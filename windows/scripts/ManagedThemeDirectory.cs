@@ -1,6 +1,5 @@
-#if NET8_0_OR_GREATER
-#nullable disable
-#endif
+// Windows PowerShell 5.1 also compiles this source using its C# 5 compiler.
+#pragma warning disable 8600, 8603, 8604, 8618, 8625
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
