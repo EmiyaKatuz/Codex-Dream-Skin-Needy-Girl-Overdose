@@ -10,8 +10,8 @@ curl --fail --silent --show-error --location \
 (cd "$src" && echo '458066457347bd6d9bc3c906aa8292bea4488577727569ddd9436fdd89d5f04d  wuffs-v0.4.c' | shasum -a 256 -c -)
 zig cc -target wasm32-wasi -U__SIZEOF_INT128__ -mbulk-memory -O2 -I"$src" \
   -c "$root/tools/image-decoder/validate.c" -o "$src/validate.o"
-zig cc -target wasm32-wasi -fno-builtin -O2 -c "$root/tools/image-decoder/arena.c" -o "$src/arena.o"
-zig wasm-ld --no-entry --strip-all --export=malloc --export=validate --import-memory \
+zig cc -target wasm32-wasi -mbulk-memory -fno-builtin-calloc -O2 -c "$root/tools/image-decoder/arena.c" -o "$src/arena.o"
+zig wasm-ld --no-entry --strip-all --export=malloc --export=validate --export=reset_arena --import-memory \
   "$src/arena.o" "$src/validate.o" -o "$root/runtime/image-decoder.wasm"
 chmod 644 "$root/runtime/image-decoder.wasm"
 node "$root/tools/sync-runtime-assets.mjs"

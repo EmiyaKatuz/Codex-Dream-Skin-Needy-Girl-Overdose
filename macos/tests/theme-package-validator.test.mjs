@@ -65,7 +65,7 @@ function fileEntry(filePath, mediaType, bytes) {
 async function makeOfficial(name, options = {}) {
   const source = path.join(tempRoot, name);
   await fs.mkdir(source);
-  const image = await fs.readFile(fixtureImage);
+  const image = options.image ?? await fs.readFile(fixtureImage);
   const theme = {
     schemaVersion: 1,
     id: options.themeId ?? "studio.contract-theme",
@@ -171,6 +171,12 @@ try {
     "theme.css",
     "theme.json",
   ]);
+
+  // Use a matching manifest digest for incomplete pixels so this exercises
+  // the decoder after the integrity and dimension checks.
+  const incomplete = (await fs.readFile(fixtureImage)).subarray(0, 4096);
+  const incompleteOfficial = await makeOfficial("incomplete-official", { image: incomplete });
+  await expectRejected(incompleteOfficial.source, "windows", /full pixel decoding/, "incomplete-official");
 
   const impossibleTimestamp = await makeOfficial("official-impossible-timestamp", {
     mutateManifest: (manifest) => { manifest.createdAt = "2026-02-30T00:00:00Z"; },
@@ -311,6 +317,14 @@ try {
   const simple = await validate(simpleSource, "macos", "simple");
   assert.equal(simple.output.format, "simple");
   assert.equal(simple.output.safeCssStatus, "validated");
+  const incompleteSimple = path.join(tempRoot, "incomplete-simple");
+  await fs.cp(simpleSource, incompleteSimple, { recursive: true });
+  await fs.writeFile(path.join(incompleteSimple, "custom-background.jpg"), incomplete);
+  await expectRejected(incompleteSimple, "macos", /full pixel decoding/, "incomplete-simple");
+  for (const injector of [macosInjector, windowsInjector]) {
+    await assert.rejects(run(process.execPath, [injector, "--check-payload", "--theme-dir", incompleteSimple]),
+      /full pixel decoding/);
+  }
   const simpleWithoutCss = path.join(tempRoot, "simple-without-css");
   await fs.mkdir(simpleWithoutCss);
   await fs.copyFile(fixtureImage, path.join(simpleWithoutCss, "custom-background.jpg"));

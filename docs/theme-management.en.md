@@ -42,7 +42,7 @@ Files may sit at the ZIP root or inside one top-level theme directory. A local s
 | Item | Limit |
 | --- | --- |
 | ZIP | 32 MiB compressed, 32 entries, 64 MiB expanded |
-| Background | 10 MiB, 16384px per edge, 50MP total |
+| Background | 10 MiB, 16384px per edge, 50MP for the canvas and for all decoded frames combined |
 | `theme.css` | 256 KiB; passes shared Safe CSS validation and targets registered theme parts |
 | Studio manifest | Platform, minimum client version, file set, sizes, and SHA-256 must match |
 

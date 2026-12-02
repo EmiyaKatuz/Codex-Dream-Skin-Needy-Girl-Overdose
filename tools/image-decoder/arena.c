@@ -2,9 +2,14 @@
 // maximum, and the module has no imports for the host filesystem or OS.
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 extern uint8_t __heap_base;
 static size_t top;
+
+void reset_arena(void) {
+  top = 0;
+}
 
 void* malloc(size_t bytes) {
   size_t start = top ? top : (size_t)&__heap_base;
@@ -19,8 +24,10 @@ void* malloc(size_t bytes) {
 
 void* calloc(size_t count, size_t size) {
   if (size && count > SIZE_MAX / size) return NULL;
-  // Allocations are never reused; WebAssembly provides zeroed memory.
-  return malloc(count * size);
+  size_t bytes = count * size;
+  void* allocation = malloc(bytes);
+  if (allocation) memset(allocation, 0, bytes);
+  return allocation;
 }
 
 void free(void* allocation) {

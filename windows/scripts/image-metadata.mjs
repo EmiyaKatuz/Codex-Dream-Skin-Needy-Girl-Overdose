@@ -153,9 +153,28 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   } else {
     try {
       const resolved = path.resolve(imagePath);
-      const bytes = await fs.readFile(resolved);
+      const handle = await fs.open(resolved, "r");
+      let bytes;
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size < 1 || stat.size > 10 * 1024 * 1024) {
+          throw new Error("Theme image must be between 1 byte and 10 MiB");
+        }
+        bytes = Buffer.alloc(stat.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (bytesRead === 0) throw new Error("Theme image changed during validation");
+          offset += bytesRead;
+        }
+        if ((await handle.stat()).size !== bytes.length) throw new Error("Theme image changed during validation");
+      } finally {
+        await handle.close();
+      }
       const metadata = readImageMetadata(bytes, path.extname(resolved));
       if (!metadata) throw new Error("Image metadata is invalid or exceeds the 16384px / 50MP safety limit");
+      const { verifyImageDecode } = await import("../assets/decode-theme-image.mjs");
+      await verifyImageDecode(bytes, metadata);
       console.log(JSON.stringify(metadata));
     } catch (error) {
       console.error(error?.message ?? String(error));
