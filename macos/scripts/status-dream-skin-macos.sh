@@ -130,7 +130,7 @@ elif [ -e "$STATE_PATH" ] || [ -L "$STATE_PATH" ]; then
   SESSION="unknown"
 fi
 
-if THEME_SNAPSHOT="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$THEME_DIR/theme.json" text 2>/dev/null)"; then
+if THEME_SNAPSHOT="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$THEME_DIR/theme.json" theme 2>/dev/null)"; then
   THEME_ID="$(read_json_text_field "$THEME_SNAPSHOT" id)"
   THEME_NAME="$(read_json_text_field "$THEME_SNAPSHOT" name)"
   [ -n "$THEME_NAME" ] || THEME_NAME="$THEME_ID"

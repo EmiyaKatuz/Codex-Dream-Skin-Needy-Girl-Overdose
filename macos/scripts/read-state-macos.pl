@@ -20,7 +20,7 @@ for my $dir (@parts) {
 sysopen(my $handle, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     or die "Cannot open state file\n";
 my @info = stat($handle);
-my $limit = 65536;
+my $limit = $mode eq 'theme' ? 1_048_576 : 65_536;
 die "Invalid state file\n" unless @info && S_ISREG($info[2]) && $info[3] == 1 &&
     $info[7] > 0 && $info[7] <= $limit;
 my $bytes = '';
@@ -38,6 +38,13 @@ if ($mode eq 'text') {
 my $json = JSON::PP->new->utf8->allow_nonref;
 my $state = eval { $json->decode($bytes) };
 die "Invalid state JSON\n" unless ref($state) eq 'HASH' && keys %$state;
+if ($mode eq 'theme') {
+    # A simplified theme may occupy 1 MiB. Only its display fields enter the shell.
+    my %display = map { $_ => $state->{$_} }
+        grep { defined $state->{$_} && !ref($state->{$_}) } qw(id name);
+    print $json->pretty->encode(\%display);
+    exit 0;
+}
 # All historical state versions contain flat scalar fields. Match whole JSON tokens
 # to detect duplicate names, including escaped spellings, before JSON::PP folds them.
 my %seen;
