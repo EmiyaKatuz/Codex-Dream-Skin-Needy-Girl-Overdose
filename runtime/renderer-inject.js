@@ -1340,7 +1340,7 @@
     ensure({ root: true });
   }).catch(() => {});
   return {
-    installed: true,
+    stylePresent: true,
     version: VERSION,
     themeId: THEME.id || "custom",
     revision: PAYLOAD_REVISION,

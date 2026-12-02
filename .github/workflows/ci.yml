@@ -92,13 +92,13 @@ jobs:
             printf 'The macOS runtime must parse state without python3 or eval.\n' >&2
             exit 1
           fi
-          if grep -n -E 'target\.(title|url)' \
-            macos/scripts/injector.mjs windows/scripts/injector.mjs >/dev/null; then
+          if grep -n -E 'target\.(title|url)|targetInfo\.title|url:[[:space:]]*(params\.)?targetInfo\.url' \
+            linux/scripts/injector.mjs macos/scripts/injector.mjs windows/scripts/injector.mjs >/dev/null; then
             printf 'Injector logs and results must not record page titles or URLs; keep only target IDs and structural markers.\n' >&2
             exit 1
           fi
           if grep -n -E '(document\.title|location\.href)' \
-            macos/scripts/injector.mjs windows/scripts/injector.mjs >/dev/null; then
+            linux/scripts/injector.mjs macos/scripts/injector.mjs windows/scripts/injector.mjs >/dev/null; then
             printf 'Injector renderer probes must not read the page title or URL back to the host.\n' >&2
             exit 1
           fi

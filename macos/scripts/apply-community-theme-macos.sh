@@ -56,11 +56,13 @@ acquire_theme_switch_lock "$LOCK_TOKEN"
 ensure_node_runtime
 STATUS_RESULT="$("$SCRIPT_DIR/status-dream-skin-macos.sh" --json --deep)" \
   || fail "The current skin state could not be checked before community apply."
+state_snapshot="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$STATE_PATH" state)" \
+  || fail "Could not read the current skin state before community apply."
 ROLLBACK_PORT="$("$NODE" -e '
 const fs = require("fs");
-const [statusJSON, statePath, expectedThemeID] = process.argv.slice(1);
+const [statusJSON, expectedThemeID] = process.argv.slice(1);
 const status = JSON.parse(statusJSON);
-const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+const state = JSON.parse(fs.readFileSync(0, "utf8"));
 if (status.session !== "active"
     || status.operation !== ""
     || status.injectorAlive !== true
@@ -76,7 +78,7 @@ if (status.session !== "active"
     || status.port < 1
     || status.port > 65535) process.exit(1);
 process.stdout.write(String(status.port));
-' "$STATUS_RESULT" "$STATE_PATH" "$EXPECTED_ACTIVE_THEME_ID")" \
+' "$STATUS_RESULT" "$EXPECTED_ACTIVE_THEME_ID" <<< "$state_snapshot")" \
   || fail "The visible skin changed or is no longer verified; community apply was cancelled before changing it."
 ROLLBACK_SNAPSHOT="$TRANSACTION_ROOT/active-before"
 
@@ -94,7 +96,7 @@ process.stdout.write(value.contentFingerprint);
 
 /usr/bin/printf '%s\n' 'Verifying the rollback snapshot against the current visible renderer...' >&2
 "$NODE" "$INJECTOR" --verify \
-  --port "$ROLLBACK_PORT" \
+  --port "$ROLLBACK_PORT" --browser-id "$(session_browser_id "$ROLLBACK_PORT")" \
   --theme-dir "$ROLLBACK_SNAPSHOT" \
   --timeout-ms 12000 >/dev/null \
   || fail "The rollback snapshot does not exactly match the current visible renderer; community apply was cancelled before switching themes."

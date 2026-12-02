@@ -32,6 +32,7 @@ const readyNativeWindow = classifyNativeWindowResponse({
 });
 const baseRenderer = {
   installed: true,
+  imageDecoded: true,
   version: exactPayload.skinVersion,
   themeId: exactPayload.expectedThemeId,
   revision: exactPayload.expectedRevision,
@@ -56,6 +57,8 @@ const baseRenderer = {
 
 assert.equal(readyNativeWindow.status, "ready");
 assert.equal(assessRendererVerification(baseRenderer, readyNativeWindow, exactPayload).pass, true);
+
+assert.equal(assessRendererVerification({ ...baseRenderer, imageDecoded: false }, readyNativeWindow, exactPayload).pass, false);
 
 const angelPayload = {
   ...exactPayload,
@@ -374,6 +377,7 @@ finish_client_operation() { return 0; }
 discover_codex_app() { return 0; }
 require_signed_node_runtime() { return 0; }
 state_field() { return 1; }
+capture_browser_id() { printf "fixture-browser"; }
 verified_cdp_endpoint() { return 1; }
 verify_macos_app_signature() { return 0; }
 codex_is_running() { return 1; }

@@ -104,6 +104,7 @@ RUNTIME_SCRIPTS=(
   migrate-retired-themes-macos.sh
   pause-dream-skin-macos.sh
   publish-theme-import.mjs
+  read-state-macos.pl
   recover-theme-imports-macos.sh
   snapshot-active-theme-macos.sh
   restore-dream-skin-macos.sh
@@ -120,9 +121,16 @@ RUNTIME_SCRIPTS=(
   write-theme.mjs
 )
 /bin/mkdir -p "$ENGINE/scripts"
+/usr/libexec/PlistBuddy -c "Add :DreamSkinScriptSHA256 dict" "$CONTENTS/Info.plist"
 for name in "${RUNTIME_SCRIPTS[@]}"; do
   [ -f "$ROOT/scripts/$name" ] || { printf 'Runtime script missing: %s\n' "$name" >&2; exit 1; }
   /bin/cp "$ROOT/scripts/$name" "$ENGINE/scripts/$name"
+  case "$name" in
+    *.sh)
+      digest="$(/usr/bin/shasum -a 256 "$ENGINE/scripts/$name" | /usr/bin/awk '{print $1}')"
+      /usr/libexec/PlistBuddy -c "Add :DreamSkinScriptSHA256:$name string $digest" "$CONTENTS/Info.plist"
+      ;;
+  esac
 done
 [ -d "$ROOT/assets" ] || { printf 'Engine directory missing: assets\n' >&2; exit 1; }
 /usr/bin/rsync -a "$ROOT/assets/" "$ENGINE/assets/"

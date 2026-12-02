@@ -16,6 +16,7 @@ discover_codex_app() { CODEX_BUNDLE="$HOME/ChatGPT.app"; record discover; }
 require_signed_node_runtime() { NODE="$FIXTURE_NODE"; record runtime; }
 ensure_node_runtime() { require_signed_node_runtime; }
 verify_macos_app_signature() { record signature; }
+capture_browser_id() { printf "fixture-browser"; }
 verified_cdp_endpoint() { [ "$FIXTURE_MODE" = live ]; }
 codex_is_running() {
   if [ "$FIXTURE_MODE" = still-running ]; then SECONDS=$((SECONDS + 20)); fi

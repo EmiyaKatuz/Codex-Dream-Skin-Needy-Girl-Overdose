@@ -7,8 +7,10 @@ require_node
 ensure_state_root
 PORT="$(state_port || true)"
 stop_injector || fail 'Could not stop the recorded injector.'
-if [ -n "$PORT" ] && cdp_ready "$PORT"; then
-  "${INJECTOR_ENV[@]}" "$NODE" "$INJECTOR" --remove --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 8000 >/dev/null
+if [ -n "$PORT" ] && ! port_is_available "$PORT"; then
+  discover_codex
+  BROWSER_ID="$(session_browser_id "$PORT")" || fail 'Could not verify the recorded Codex browser.'
+  "${INJECTOR_ENV[@]}" "$NODE" "$INJECTOR" --remove --port "$PORT" --browser-id "$BROWSER_ID" --theme-dir "$THEME_DIR" --timeout-ms 8000 >/dev/null
 fi
 rm -f "$STATE_PATH"
 desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/Codex.desktop"

@@ -590,6 +590,8 @@ function Install-DreamSkinRuntimeEngine {
     'assets\safe-css-policy.json',
     'assets\safe-css-validator.mjs',
     'assets\selectors.json',
+    'assets\decode-theme-image.mjs',
+    'assets\image-decoder.wasm',
     'assets\theme-package-validator.mjs',
     'assets\theme-preferences.mjs',
     'assets\retired-theme-migration.mjs',
@@ -611,6 +613,7 @@ function Install-DreamSkinRuntimeEngine {
     'scripts\restore-dream-skin.ps1',
     'scripts\start-dream-skin.ps1',
     'scripts\theme-windows.ps1',
+    'scripts\ManagedThemeDirectory.cs',
     'scripts\tray-dream-skin.ps1',
     'assets\theme-manager\DreamSkin.ThemeManager.exe',
     'scripts\validate-safe-css-file.mjs',
@@ -1953,12 +1956,64 @@ function Wait-DreamSkinPortAvailable {
   return $false
 }
 
+function Assert-DreamSkinStateJsonFields {
+  param([Parameter(Mandatory = $true)][string]$Json)
+
+  # State versions 1-3 use a flat record. Check the wire types and names before
+  # ConvertFrom-Json can fold duplicate keys or coerce timestamp strings.
+  $numeric = @(
+    'schemaVersion', 'port', 'injectorPid', 'codexPid', 'codexStartTimeFileTimeUtc',
+    'codexSessionId', 'nativeBackdropBefore', 'acrylicMonitorPid', 'acrylicTargetPid',
+    'acrylicTargetStartTimeFileTimeUtc', 'acrylicTargetWindowHandle'
+  )
+  $text = @(
+    'platform', 'injectorStartedAt', 'injectorPath', 'nodePath', 'nodeVersion',
+    'codexExe', 'codexPackageRoot', 'codexPackageFullName', 'codexPackageFamilyName',
+    'codexVersion', 'browserId', 'profilePath', 'themeDir', 'pauseFile', 'windowMaterial',
+    'acrylicMonitorStartedAt', 'acrylicMonitorPath', 'acrylicMonitorStopFile',
+    'acrylicMonitorArmFile', 'acrylicTargetExecutablePath', 'acrylicTargetPackageFamilyName',
+    'acrylicTargetWindowClass', 'startupPhase', 'createdAt', 'startedAt', 'skillRoot'
+  )
+  $nullable = @('profilePath', 'nativeBackdropBefore', 'acrylicMonitorPid', 'acrylicMonitorStartedAt',
+    'acrylicMonitorPath', 'acrylicMonitorStopFile', 'acrylicMonitorArmFile', 'acrylicTargetPid',
+    'acrylicTargetStartTimeFileTimeUtc', 'acrylicTargetExecutablePath', 'acrylicTargetPackageFamilyName',
+    'acrylicTargetWindowClass', 'acrylicTargetWindowHandle')
+  $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  $source = $Json.Trim()
+  if ($source.Length -lt 2 -or $source[0] -ne '{' -or $source[$source.Length - 1] -ne '}') {
+    throw 'Invalid state object.'
+  }
+  $member = [regex]'\G\s*"(?<key>[a-zA-Z][a-zA-Z0-9]*)"\s*:\s*(?<value>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*"|-?(?:0|[1-9]\d*)|null)\s*(?<end>[,}])'
+  $offset = 1
+  do {
+    $match = $member.Match($source, $offset)
+    if (-not $match.Success) { throw 'Invalid state member.' }
+    $key = $match.Groups['key'].Value
+    $value = $match.Groups['value'].Value
+    if (-not $seen.Add($key) -or
+      ($numeric -cnotcontains $key -and $text -cnotcontains $key) -or
+      ($value -ceq 'null' -and $nullable -cnotcontains $key) -or
+      ($value -cne 'null' -and ($value[0] -eq '"') -ne ($text -ccontains $key))) {
+      throw 'Invalid state field.'
+    }
+    $offset = $match.Index + $match.Length
+  } while ($match.Groups['end'].Value -ceq ',')
+  if ($offset -ne $source.Length -or -not $seen.Contains('port') -or -not $seen.Contains('injectorPid')) {
+    throw 'Incomplete state record.'
+  }
+}
+
 function Read-DreamSkinState {
   param([Parameter(Mandatory = $true)][string]$Path)
-  if (-not (Test-Path -LiteralPath $Path)) { return $null }
   try {
-    $state = (Read-DreamSkinUtf8File -Path $Path) | ConvertFrom-Json -ErrorAction Stop
-    if ($null -eq $state -or $state -is [string] -or $state -is [array]) { throw 'State root must be an object.' }
+    if (-not ('DreamSkin.Security.ManagedThemeDirectory' -as [type])) {
+      Add-Type -Path (Join-Path $PSScriptRoot 'ManagedThemeDirectory.cs') -ErrorAction Stop
+    }
+    $bytes = [DreamSkin.Security.ManagedThemeDirectory]::ReadBoundedFile($Path, 65536)
+    if ($null -eq $bytes) { return $null }
+    $json = ConvertFrom-DreamSkinUtf8Bytes -Bytes $bytes -Path $Path
+    Assert-DreamSkinStateJsonFields -Json $json
+    $state = ConvertFrom-Json -InputObject $json -ErrorAction Stop
     $properties = @($state.PSObject.Properties.Name)
     if ($properties -contains 'platform' -and "$($state.platform)" -ine 'windows') {
       throw 'State platform is not Windows.'

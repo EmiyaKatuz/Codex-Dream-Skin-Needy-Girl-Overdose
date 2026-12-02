@@ -161,6 +161,7 @@ if (-not $SourceRoot) {
 $sourceRoot = [System.IO.Path]::GetFullPath($SourceRoot)
 $commonSourcePath = Join-Path $sourceRoot 'scripts\common-windows.ps1'
 $startSourcePath = Join-Path $sourceRoot 'scripts\start-dream-skin.ps1'
+$directorySourcePath = Join-Path $sourceRoot 'scripts\ManagedThemeDirectory.cs'
 $themeSourcePath = Join-Path $sourceRoot 'scripts\theme-windows.ps1'
 $injectorSourcePath = Join-Path $sourceRoot 'scripts\injector.mjs'
 $patchSourcePath = Join-Path $sourceRoot 'scripts\patch-dream-skin.ps1'
@@ -191,6 +192,7 @@ Assert-DreamSkinPatchSource -Root $sourceRoot
 
 $installedCommon = Join-Path $engine.Scripts 'common-windows.ps1'
 $installedStart = Join-Path $engine.Scripts 'start-dream-skin.ps1'
+$installedDirectoryHelper = Join-Path $engine.Scripts 'ManagedThemeDirectory.cs'
 $installedTheme = Join-Path $engine.Scripts 'theme-windows.ps1'
 $installedInjector = Join-Path $engine.Scripts 'injector.mjs'
 $installedPatch = Join-Path $engine.Scripts 'patch-dream-skin.ps1'
@@ -203,6 +205,7 @@ $installedPredicateRuntime = Join-Path $engine.Root 'assets\css-predicate-cache.
 $patchIdentityPairs = @(
   @{ Source = $commonSourcePath; Installed = $installedCommon },
   @{ Source = $startSourcePath; Installed = $installedStart },
+  @{ Source = $directorySourcePath; Installed = $installedDirectoryHelper },
   @{ Source = $themeSourcePath; Installed = $installedTheme },
   @{ Source = $injectorSourcePath; Installed = $installedInjector },
   @{ Source = $patchSourcePath; Installed = $installedPatch },
@@ -261,6 +264,7 @@ try {
 
     $stagedCommon = Join-Path $stagingRoot 'scripts\common-windows.ps1'
     $stagedStart = Join-Path $stagingRoot 'scripts\start-dream-skin.ps1'
+    $stagedDirectoryHelper = Join-Path $stagingRoot 'scripts\ManagedThemeDirectory.cs'
     $stagedTheme = Join-Path $stagingRoot 'scripts\theme-windows.ps1'
     $stagedInjector = Join-Path $stagingRoot 'scripts\injector.mjs'
     $stagedPatch = Join-Path $stagingRoot 'scripts\patch-dream-skin.ps1'
@@ -272,6 +276,7 @@ try {
     $stagedPredicateRuntime = Join-Path $stagingRoot 'assets\css-predicate-cache.mjs'
     Copy-Item -LiteralPath $commonSourcePath -Destination $stagedCommon -Force -ErrorAction Stop
     Copy-Item -LiteralPath $startSourcePath -Destination $stagedStart -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $directorySourcePath -Destination $stagedDirectoryHelper -Force -ErrorAction Stop
     Copy-Item -LiteralPath $themeSourcePath -Destination $stagedTheme -Force -ErrorAction Stop
     Copy-Item -LiteralPath $injectorSourcePath -Destination $stagedInjector -Force -ErrorAction Stop
     Copy-Item -LiteralPath $patchSourcePath -Destination $stagedPatch -Force -ErrorAction Stop
@@ -288,6 +293,7 @@ try {
     $patchPairs = @(
       @{ Relative = 'scripts\common-windows.ps1'; Source = $commonSourcePath; Staged = $stagedCommon; Installed = $installedCommon },
       @{ Relative = 'scripts\start-dream-skin.ps1'; Source = $startSourcePath; Staged = $stagedStart; Installed = $installedStart },
+      @{ Relative = 'scripts\ManagedThemeDirectory.cs'; Source = $directorySourcePath; Staged = $stagedDirectoryHelper; Installed = $installedDirectoryHelper },
       @{ Relative = 'scripts\theme-windows.ps1'; Source = $themeSourcePath; Staged = $stagedTheme; Installed = $installedTheme },
       @{ Relative = 'scripts\injector.mjs'; Source = $injectorSourcePath; Staged = $stagedInjector; Installed = $installedInjector },
       @{ Relative = 'scripts\patch-dream-skin.ps1'; Source = $patchSourcePath; Staged = $stagedPatch; Installed = $installedPatch },

@@ -292,6 +292,7 @@ else
 fi
 "$ROOT/tests/community-apply-transaction.test.sh"
 "$ROOT/tests/theme-zip-extract.test.sh"
+"$ROOT/tests/menubar-bundle-integrity.test.sh"
 "$ROOT/tests/installer-preflight.test.sh"
 "$ROOT/tests/menubar-upgrade-transaction.test.sh"
 "$NODE" "$ROOT/tests/theme-config.test.mjs"

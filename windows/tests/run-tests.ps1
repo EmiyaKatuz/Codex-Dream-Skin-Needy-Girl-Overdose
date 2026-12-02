@@ -941,6 +941,31 @@ args = [
     throw 'A supported schema 2 state was rejected.'
   }
 
+  $legacyJson = '{"port":9335,"injectorPid":1234,"startedAt":"2026-01-01","skillRoot":"C:/DreamSkin","profilePath":null}'
+  Write-DreamSkinUtf8FileAtomically -Path $statePath -Content $legacyJson.PadRight(65536)
+  if ((Read-DreamSkinState -Path $statePath).port -ne 9335) { throw 'Expected a complete 64 KiB state.' }
+  foreach ($invalid in @($legacyJson.PadRight(65537), '{"port":"9335","injectorPid":1234}',
+    '{"port":9335,"port":9335,"injectorPid":1234}', '{"port":9335,"injectorPid":1234,"extra":true}')) {
+    Write-DreamSkinUtf8FileAtomically -Path $statePath -Content $invalid
+    $rejected = $false
+    try { $null = Read-DreamSkinState -Path $statePath } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Invalid runtime state was accepted.' }
+  }
+  Write-DreamSkinState -Path $statePath -State $legacyState
+
+  $aliasParent = Join-Path $temporaryRoot 'state-read-alias'
+  $realParent = Join-Path $temporaryRoot 'state-read-real'
+  [void][System.IO.Directory]::CreateDirectory($realParent)
+  Write-DreamSkinState -Path (Join-Path $realParent 'state.json') -State $legacyState
+  New-Item -ItemType Junction -Path $aliasParent -Target $realParent | Out-Null
+  try {
+    $rejected = $false
+    try { $null = Read-DreamSkinState -Path (Join-Path $aliasParent 'state.json') } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Runtime state was read through a directory junction.' }
+  } finally {
+    [System.IO.Directory]::Delete($aliasParent)
+  }
+
   $fakePackageRoot = Join-Path $temporaryRoot 'OpenAI.Codex_1.2.3.4_x64__test'
   $fakeExecutable = Join-Path $fakePackageRoot 'app\ChatGPT.exe'
   New-Item -ItemType Directory -Path (Split-Path -Parent $fakeExecutable) -Force | Out-Null
@@ -1456,7 +1481,7 @@ args = [
     'dream-skin.css', 'internet-angel-acrylic.css', 'internet-angel-extension.css',
     'internet-angel-extension.js', 'css-predicate-cache.mjs', 'renderer-inject.js', 'safe-css-policy.json', 'safe-css-validator.mjs', 'selectors.json',
     'retired-theme-migration.mjs', 'retired-theme-catalog.json',
-    'theme-package-validator.mjs', 'theme-preferences.mjs', 'theme-motion.js', 'theme-motion.css', 'motion-settings.mjs', 'motion-payload.mjs'
+    'decode-theme-image.mjs', 'image-decoder.wasm', 'theme-package-validator.mjs', 'theme-preferences.mjs', 'theme-motion.js', 'theme-motion.css', 'motion-settings.mjs', 'motion-payload.mjs'
   )) {
     Copy-Item -LiteralPath (Join-Path $Root "assets\$releaseAsset") `
       -Destination $releaseFixtureAssets -Force
@@ -1476,6 +1501,7 @@ args = [
   Copy-Item -LiteralPath (Join-Path $Root 'scripts\localization-windows.ps1') -Destination $releaseFixtureScripts -Force
   Copy-Item -LiteralPath (Join-Path $Root 'scripts\restore-dream-skin.ps1') -Destination $releaseFixtureScripts -Force
   Copy-Item -LiteralPath (Join-Path $Root 'scripts\start-dream-skin.ps1') -Destination $releaseFixtureScripts -Force
+  Copy-Item -LiteralPath (Join-Path $Root 'scripts\ManagedThemeDirectory.cs') -Destination $releaseFixtureScripts -Force
   Copy-Item -LiteralPath (Join-Path $Root 'scripts\theme-windows.ps1') -Destination $releaseFixtureScripts -Force
   Copy-Item -LiteralPath (Join-Path $Root 'assets\theme-manager') -Destination $releaseFixtureAssets -Recurse -Force
   Copy-Item -LiteralPath (Join-Path $Root 'scripts\tray-dream-skin.ps1') -Destination $releaseFixtureScripts -Force

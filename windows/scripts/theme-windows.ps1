@@ -124,10 +124,15 @@ function ConvertFrom-DreamSkinCommunityThemeMetadata {
   if ($jsonBytes -lt 1 -or $jsonBytes -gt $script:DreamSkinMaxCommunityMetadataBytes) {
     throw 'Community theme metadata is empty or exceeds the 64 KiB limit.'
   }
-  $trimmedJson = $Json.Trim()
-  if (-not $trimmedJson.StartsWith('{', [System.StringComparison]::Ordinal) -or
-    -not $trimmedJson.EndsWith('}', [System.StringComparison]::Ordinal)) {
-    throw 'Community theme metadata must be a JSON object.'
+  # ConvertFrom-Json collapses duplicate keys. Match exactly ten scalar members
+  # before requiring each distinct, case-sensitive property and its expected type.
+  $space = '[ \t\r\n]*'
+  $string = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+  $scalar = "(?:$string|true|false|0|[1-9][0-9]*)"
+  $member = "${string}${space}:${space}${scalar}"
+  $wireFormat = "\A${space}\{${space}${member}(?:${space},${space}${member}){9}${space}\}${space}\z"
+  if (-not [regex]::IsMatch($Json, $wireFormat)) {
+    throw 'Community theme metadata must contain the ten required JSON fields.'
   }
   try { $metadata = $Json | ConvertFrom-Json -ErrorAction Stop } catch {
     throw 'Community theme metadata is not valid JSON.'
@@ -140,6 +145,10 @@ function ConvertFrom-DreamSkinCommunityThemeMetadata {
   $id = Get-DreamSkinCommunityMetadataProperty -Metadata $metadata -Name 'id'
   if ($id -isnot [string] -or $id -cne $ExpectedVersionId) {
     throw 'Community theme metadata does not match the requested version id.'
+  }
+  $approved = Get-DreamSkinCommunityMetadataProperty -Metadata $metadata -Name 'approved'
+  if ($approved -isnot [bool] -or -not $approved) {
+    throw 'This community theme version has not been approved.'
   }
   $applyCompatible = Get-DreamSkinCommunityMetadataProperty `
     -Metadata $metadata -Name 'applyCompatible'
@@ -185,6 +194,7 @@ function ConvertFrom-DreamSkinCommunityThemeMetadata {
 
   return [pscustomobject]@{
     Id = $id
+    Approved = $approved
     ApplyCompatible = $applyCompatible
     ThemeId = $themeId
     Name = $name
@@ -217,6 +227,21 @@ function Assert-DreamSkinNoReparseComponents {
   }
 }
 
+function Get-DreamSkinDirectoryLease {
+  param([Parameter(Mandatory = $true)][string]$Path, [switch]$Create)
+  if (-not ('DreamSkin.Security.ManagedThemeDirectory' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'ManagedThemeDirectory.cs') -ErrorAction Stop
+  }
+  return [DreamSkin.Security.ManagedThemeDirectory]::Pin($Path, $Create.IsPresent)
+}
+
+function Copy-DreamSkinThemeFile {
+  param([string]$Source, [string]$Destination)
+  $bytes = [DreamSkin.Security.ManagedThemeDirectory]::ReadBoundedFile($Source, $script:DreamSkinMaxImageBytes)
+  if ($null -eq $bytes) { throw 'The theme source file disappeared before publication.' }
+  [DreamSkin.Security.ManagedThemeDirectory]::WriteAtomic($Destination, $bytes)
+}
+
 function Ensure-DreamSkinManagedDirectory {
   param(
     [Parameter(Mandatory = $true)][string]$Path,
@@ -228,21 +253,15 @@ function Ensure-DreamSkinManagedDirectory {
       $fullPath.StartsWith($fullRoot + '\', [System.StringComparison]::OrdinalIgnoreCase))) {
     throw "Managed Dream Skin path escaped its state root: $fullPath"
   }
-  Assert-DreamSkinNoReparseComponents -Path $fullPath
-  if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-    throw "Managed Dream Skin path is a file, not a directory: $fullPath"
-  }
-  New-Item -ItemType Directory -Force -Path $fullPath | Out-Null
-  Assert-DreamSkinNoReparseComponents -Path $fullPath
-  if (-not (Test-Path -LiteralPath $fullPath -PathType Container)) {
-    throw "Managed Dream Skin directory could not be created: $fullPath"
-  }
+  $lease = Get-DreamSkinDirectoryLease -Path $fullPath -Create
+  $lease.Dispose()
 }
 
 function Remove-DreamSkinManagedDirectoryVerified {
   param(
     [Parameter(Mandatory = $true)][string]$Path,
-    [Parameter(Mandatory = $true)][string]$Root
+    [Parameter(Mandatory = $true)][string]$Root,
+    [string]$ExpectedIdentity
   )
   $fullPath = [System.IO.Path]::GetFullPath($Path)
   $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
@@ -254,10 +273,8 @@ function Remove-DreamSkinManagedDirectoryVerified {
   if (-not (Test-Path -LiteralPath $fullPath -PathType Container -ErrorAction Stop)) {
     throw "Managed Dream Skin cleanup target is not a directory: $fullPath"
   }
-  # Windows PowerShell 5.1's FileSystem provider cannot reliably recurse past
-  # MAX_PATH. Directory.Delete uses the framework's long-path support after the
-  # containment and reparse checks above have bound the exact managed target.
-  [System.IO.Directory]::Delete($fullPath, $true)
+  $parent = Get-DreamSkinDirectoryLease -Path ([System.IO.Path]::GetDirectoryName($fullPath))
+  try { [DreamSkin.Security.ManagedThemeDirectory]::RemoveTree($fullPath, $ExpectedIdentity) } finally { $parent.Dispose() }
   if (Test-Path -LiteralPath $fullPath -ErrorAction Stop) {
     throw "Managed Dream Skin cleanup was not verified: $fullPath"
   }
@@ -494,7 +511,7 @@ function Update-DreamSkinLegacyManagedActiveThemeSchema {
   Assert-DreamSkinNoReparseComponents -Path $imagePath
   Assert-DreamSkinImageFile -Path $imagePath
   $theme | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 1
-  Write-DreamSkinUtf8FileAtomically -Path $themePath `
+  Write-DreamSkinUtf8FileDurably -Path $themePath `
     -Content (($theme | ConvertTo-Json -Depth 8) + "`r`n")
   return $true
 }
@@ -569,7 +586,7 @@ function Update-DreamSkinLegacyManagedSavedThemeSchema {
     Assert-DreamSkinSafeCssFile -Path $cssPath
   }
   $theme | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 1
-  Write-DreamSkinUtf8FileAtomically -Path $themePath `
+  Write-DreamSkinUtf8FileDurably -Path $themePath `
     -Content (($theme | ConvertTo-Json -Depth 8) + "`r`n")
   return $true
 }
@@ -579,14 +596,14 @@ function Write-DreamSkinTheme {
     [Parameter(Mandatory = $true)][string]$ThemeDirectory,
     [Parameter(Mandatory = $true)][object]$Theme
   )
-  Assert-DreamSkinNoReparseComponents -Path $ThemeDirectory
-  New-Item -ItemType Directory -Force -Path $ThemeDirectory | Out-Null
-  Assert-DreamSkinNoReparseComponents -Path $ThemeDirectory
-  $Theme = Normalize-DreamSkinThemeContract -Theme $Theme
-  $json = $Theme | ConvertTo-Json -Depth 8
-  $themePath = Join-Path $ThemeDirectory 'theme.json'
-  Assert-DreamSkinNoReparseComponents -Path $themePath
-  Write-DreamSkinUtf8FileAtomically -Path $themePath -Content ($json + "`r`n")
+  $lease = Get-DreamSkinDirectoryLease -Path $ThemeDirectory -Create
+  try {
+    $Theme = Normalize-DreamSkinThemeContract -Theme $Theme
+    $json = $Theme | ConvertTo-Json -Depth 8
+    $themePath = Join-Path $ThemeDirectory 'theme.json'
+    Assert-DreamSkinNoReparseComponents -Path $themePath
+    [DreamSkin.Security.ManagedThemeDirectory]::WriteAtomic($themePath, [Text.Encoding]::UTF8.GetBytes($json + "`r`n"))
+  } finally { $lease.Dispose() }
 }
 
 function Get-DreamSkinActiveThemeAppearance {
@@ -646,74 +663,81 @@ function Initialize-DreamSkinThemeStore {
   foreach ($directory in @($paths.Root, $paths.Active, $paths.Saved, $paths.Images)) {
     Ensure-DreamSkinManagedDirectory -Path $directory -Root $paths.Root
   }
-  Invoke-DreamSkinThemeReplacementRecovery -Paths $paths
-  $assetRoot = Join-Path $SkillRoot 'assets'
-  $bundledTheme = Read-DreamSkinTheme -ThemeDirectory $assetRoot
-  $assetImage = $bundledTheme.ImagePath
-  $assetImageName = [System.IO.Path]::GetFileName($assetImage)
-  $bundledPresetId = "$($bundledTheme.Theme.id)"
-  if ($bundledPresetId -cnotmatch '^preset-[A-Za-z0-9_-]{1,72}$') {
-    throw "Bundled theme id must be a safe preset id: $bundledPresetId"
-  }
-  $activeTheme = Join-Path $paths.Active 'theme.json'
-  Assert-DreamSkinNoReparseComponents -Path $activeTheme
-  if (-not (Test-Path -LiteralPath $activeTheme -PathType Leaf)) {
-    Ensure-DreamSkinManagedDirectory -Path $paths.Active -Root $paths.Root
-    Assert-DreamSkinNoReparseComponents -Path (Join-Path $paths.Active $assetImageName)
-    $activeImage = Join-Path $paths.Active $assetImageName
-    Copy-Item -LiteralPath $assetImage -Destination $activeImage -Force
-    Assert-DreamSkinNoReparseComponents -Path $activeImage
-    Assert-DreamSkinImageFile -Path $activeImage
-    $imageArchive = Join-Path $paths.Images $assetImageName
-    Assert-DreamSkinNoReparseComponents -Path $imageArchive
-    Copy-Item -LiteralPath $assetImage -Destination $imageArchive -Force
-    Assert-DreamSkinNoReparseComponents -Path $imageArchive
-    Assert-DreamSkinImageFile -Path $imageArchive
+  $leases = [System.Collections.Generic.List[IDisposable]]::new()
+  try {
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $paths.Active))
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $paths.Images))
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $paths.Saved))
+    Invoke-DreamSkinThemeReplacementRecovery -Paths $paths
+    $assetRoot = Join-Path $SkillRoot 'assets'
+    $bundledTheme = Read-DreamSkinTheme -ThemeDirectory $assetRoot
+    $assetImage = $bundledTheme.ImagePath
+    $assetImageName = [System.IO.Path]::GetFileName($assetImage)
+    $bundledPresetId = "$($bundledTheme.Theme.id)"
+    if ($bundledPresetId -cnotmatch '^preset-[A-Za-z0-9_-]{1,72}$') {
+      throw "Bundled theme id must be a safe preset id: $bundledPresetId"
+    }
+    $activeTheme = Join-Path $paths.Active 'theme.json'
     Assert-DreamSkinNoReparseComponents -Path $activeTheme
-    Copy-Item -LiteralPath (Join-Path $assetRoot 'theme.json') -Destination $activeTheme -Force
-  }
-  $null = Update-DreamSkinLegacyManagedActiveThemeSchema `
-    -ThemeDirectory $paths.Active -ManagedRoot $paths.Root
-  # Refresh only the retained JPEG; recognized retired packs are archived below.
-  $presetDirectory = Join-Path $paths.Saved $bundledPresetId
-  $presetTheme = Join-Path $presetDirectory 'theme.json'
-  Assert-DreamSkinNoReparseComponents -Path $presetDirectory
-  Assert-DreamSkinNoReparseComponents -Path $presetTheme
-  # Refresh the saved copy on every run (matching macOS seeding) so preset
-  # metadata upgrades — e.g. the #183 appearance pin — reach existing installs.
-  Ensure-DreamSkinManagedDirectory -Path $presetDirectory -Root $paths.Root
-  $presetImage = Join-Path $presetDirectory $assetImageName
-  Assert-DreamSkinNoReparseComponents -Path $presetImage
-  Copy-Item -LiteralPath $assetImage -Destination $presetImage -Force
-  Assert-DreamSkinNoReparseComponents -Path $presetImage
-  Assert-DreamSkinImageFile -Path $presetImage
-  Assert-DreamSkinNoReparseComponents -Path $presetTheme
-  Copy-Item -LiteralPath (Join-Path $assetRoot 'theme.json') -Destination $presetTheme -Force
-  # Refresh the staged active copy of official presets too; otherwise metadata
-  # staged by an older engine (e.g. pre-#183 appearance "auto") keeps steering
-  # the appearanceTheme pin after upgrades.
-  if (Test-Path -LiteralPath $activeTheme -PathType Leaf) {
-    $activeId = ''
-    try {
-      $activeId = "$((Read-DreamSkinTheme -ThemeDirectory $paths.Active -SkipImageMetadata).Theme.id)"
-    } catch {}
-    $refreshSource = $null
-    if ($activeId -ceq $bundledPresetId) { $refreshSource = $assetRoot }
-    if ($null -ne $refreshSource) {
-      $sourcePack = Read-DreamSkinTheme -ThemeDirectory $refreshSource
-      $sourceJson = Read-DreamSkinUtf8File -Path $sourcePack.ThemePath
-      $activeJson = Read-DreamSkinUtf8File -Path $activeTheme
-      if ($sourceJson -cne $activeJson) {
-        $sourceImageName = [System.IO.Path]::GetFileName($sourcePack.ImagePath)
-        $refreshedImage = Join-Path $paths.Active $sourceImageName
-        Assert-DreamSkinNoReparseComponents -Path $refreshedImage
-        Copy-Item -LiteralPath $sourcePack.ImagePath -Destination $refreshedImage -Force
-        Assert-DreamSkinNoReparseComponents -Path $refreshedImage
-        Assert-DreamSkinImageFile -Path $refreshedImage
-        Copy-Item -LiteralPath $sourcePack.ThemePath -Destination $activeTheme -Force
+    if (-not (Test-Path -LiteralPath $activeTheme -PathType Leaf)) {
+      Ensure-DreamSkinManagedDirectory -Path $paths.Active -Root $paths.Root
+      Assert-DreamSkinNoReparseComponents -Path (Join-Path $paths.Active $assetImageName)
+      $activeImage = Join-Path $paths.Active $assetImageName
+      Copy-DreamSkinThemeFile -Source $assetImage -Destination $activeImage
+      Assert-DreamSkinNoReparseComponents -Path $activeImage
+      Assert-DreamSkinImageFile -Path $activeImage
+      $imageArchive = Join-Path $paths.Images $assetImageName
+      Assert-DreamSkinNoReparseComponents -Path $imageArchive
+      Copy-DreamSkinThemeFile -Source $assetImage -Destination $imageArchive
+      Assert-DreamSkinNoReparseComponents -Path $imageArchive
+      Assert-DreamSkinImageFile -Path $imageArchive
+      Assert-DreamSkinNoReparseComponents -Path $activeTheme
+      Copy-DreamSkinThemeFile -Source (Join-Path $assetRoot 'theme.json') -Destination $activeTheme
+    }
+    $null = Update-DreamSkinLegacyManagedActiveThemeSchema `
+      -ThemeDirectory $paths.Active -ManagedRoot $paths.Root
+    # Refresh only the retained JPEG; recognized retired packs are archived below.
+    $presetDirectory = Join-Path $paths.Saved $bundledPresetId
+    $presetTheme = Join-Path $presetDirectory 'theme.json'
+    Assert-DreamSkinNoReparseComponents -Path $presetDirectory
+    Assert-DreamSkinNoReparseComponents -Path $presetTheme
+    # Refresh the saved copy on every run (matching macOS seeding) so preset
+    # metadata upgrades — e.g. the #183 appearance pin — reach existing installs.
+    Ensure-DreamSkinManagedDirectory -Path $presetDirectory -Root $paths.Root
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $presetDirectory))
+    $presetImage = Join-Path $presetDirectory $assetImageName
+    Assert-DreamSkinNoReparseComponents -Path $presetImage
+    Copy-DreamSkinThemeFile -Source $assetImage -Destination $presetImage
+    Assert-DreamSkinNoReparseComponents -Path $presetImage
+    Assert-DreamSkinImageFile -Path $presetImage
+    Assert-DreamSkinNoReparseComponents -Path $presetTheme
+    Copy-DreamSkinThemeFile -Source (Join-Path $assetRoot 'theme.json') -Destination $presetTheme
+    # Refresh the staged active copy of official presets too; otherwise metadata
+    # staged by an older engine (e.g. pre-#183 appearance "auto") keeps steering
+    # the appearanceTheme pin after upgrades.
+    if (Test-Path -LiteralPath $activeTheme -PathType Leaf) {
+      $activeId = ''
+      try {
+        $activeId = "$((Read-DreamSkinTheme -ThemeDirectory $paths.Active -SkipImageMetadata).Theme.id)"
+      } catch {}
+      $refreshSource = $null
+      if ($activeId -ceq $bundledPresetId) { $refreshSource = $assetRoot }
+      if ($null -ne $refreshSource) {
+        $sourcePack = Read-DreamSkinTheme -ThemeDirectory $refreshSource
+        $sourceJson = Read-DreamSkinUtf8File -Path $sourcePack.ThemePath
+        $activeJson = Read-DreamSkinUtf8File -Path $activeTheme
+        if ($sourceJson -cne $activeJson) {
+          $sourceImageName = [System.IO.Path]::GetFileName($sourcePack.ImagePath)
+          $refreshedImage = Join-Path $paths.Active $sourceImageName
+          Assert-DreamSkinNoReparseComponents -Path $refreshedImage
+          Copy-DreamSkinThemeFile -Source $sourcePack.ImagePath -Destination $refreshedImage
+          Assert-DreamSkinNoReparseComponents -Path $refreshedImage
+          Assert-DreamSkinImageFile -Path $refreshedImage
+          Copy-DreamSkinThemeFile -Source $sourcePack.ThemePath -Destination $activeTheme
+        }
       }
     }
-  }
+  } finally { foreach ($lease in $leases) { $lease.Dispose() } }
   Invoke-DreamSkinRetiredThemeMigration -SkillRoot $SkillRoot -StateRoot $StateRoot
   $null = Read-DreamSkinTheme -ThemeDirectory $paths.Active
   return $paths
@@ -737,69 +761,75 @@ function Set-DreamSkinActiveTheme {
   Ensure-DreamSkinManagedDirectory -Path $paths.Root -Root $paths.Root
   Ensure-DreamSkinManagedDirectory -Path $paths.Active -Root $paths.Root
   Ensure-DreamSkinManagedDirectory -Path $paths.Images -Root $paths.Root
-  $source = [System.IO.Path]::GetFullPath($ImagePath)
-  Assert-DreamSkinImageFile -Path $source
-  $extension = [System.IO.Path]::GetExtension($source).ToLowerInvariant()
-  $oldImage = $null
-  try { $oldImage = (Read-DreamSkinTheme -ThemeDirectory $paths.Active).ImagePath } catch {}
-  if ($null -eq $Theme) {
-    $Theme = [pscustomobject]@{
-      schemaVersion = 1
-      id = 'custom'
-      name = '自定义主题'
-      appearance = 'auto'
-      art = [pscustomobject]@{ focusX = $null; focusY = $null; safeArea = 'auto'; taskMode = 'auto' }
-    }
-  }
-  $imageName = New-DreamSkinThemeImageName -Extension $extension
-  $target = Join-Path $paths.Active $imageName
-  $temporary = Join-Path $paths.Active ('.dream-tmp-' + [guid]::NewGuid().ToString('N') + $extension)
-  $temporaryCss = $null
+  $leases = [System.Collections.Generic.List[IDisposable]]::new()
   try {
-    if ($SafeCssPath) {
-      $safeCssSource = [System.IO.Path]::GetFullPath($SafeCssPath)
-      Assert-DreamSkinSafeCssFile -Path $safeCssSource
-      $temporaryCss = Join-Path $paths.Active ('.dream-tmp-' + [guid]::NewGuid().ToString('N') + '.css')
-      Assert-DreamSkinNoReparseComponents -Path $temporaryCss
-      Copy-Item -LiteralPath $safeCssSource -Destination $temporaryCss -Force
-      Assert-DreamSkinSafeCssFile -Path $temporaryCss
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $paths.Active))
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $paths.Images))
+    $source = [System.IO.Path]::GetFullPath($ImagePath)
+    Assert-DreamSkinImageFile -Path $source
+    $extension = [System.IO.Path]::GetExtension($source).ToLowerInvariant()
+    $oldImage = $null
+    try { $oldImage = (Read-DreamSkinTheme -ThemeDirectory $paths.Active).ImagePath } catch {}
+    if ($null -eq $Theme) {
+      $Theme = [pscustomobject]@{
+        schemaVersion = 1
+        id = 'custom'
+        name = '自定义主题'
+        appearance = 'auto'
+        art = [pscustomobject]@{ focusX = $null; focusY = $null; safeArea = 'auto'; taskMode = 'auto' }
+      }
     }
-    Assert-DreamSkinNoReparseComponents -Path $target
-    Assert-DreamSkinNoReparseComponents -Path $temporary
-    Copy-Item -LiteralPath $source -Destination $temporary -Force
-    Assert-DreamSkinNoReparseComponents -Path $temporary
-    Assert-DreamSkinImageFile -Path $temporary
-    Move-Item -LiteralPath $temporary -Destination $target -Force
-    Assert-DreamSkinNoReparseComponents -Path $target
-    Assert-DreamSkinImageFile -Path $target
-    $Theme | Add-Member -NotePropertyName image -NotePropertyValue $imageName -Force
-    if ($Name) { $Theme | Add-Member -NotePropertyName name -NotePropertyValue $Name -Force }
-    $Theme = Normalize-DreamSkinThemeContract -Theme $Theme
-    $activeCss = Join-Path $paths.Active 'theme.css'
-    Assert-DreamSkinNoReparseComponents -Path $activeCss
-    if ($temporaryCss) {
-      Move-Item -LiteralPath $temporaryCss -Destination $activeCss -Force
-      $temporaryCss = $null
-      Assert-DreamSkinSafeCssFile -Path $activeCss
-    } else {
-      Remove-Item -LiteralPath $activeCss -Force -ErrorAction SilentlyContinue
+    $imageName = New-DreamSkinThemeImageName -Extension $extension
+    $target = Join-Path $paths.Active $imageName
+    $temporary = Join-Path $paths.Active ('.dream-tmp-' + [guid]::NewGuid().ToString('N') + $extension)
+    $temporaryCss = $null
+    try {
+      if ($SafeCssPath) {
+        $safeCssSource = [System.IO.Path]::GetFullPath($SafeCssPath)
+        Assert-DreamSkinSafeCssFile -Path $safeCssSource
+        $temporaryCss = Join-Path $paths.Active ('.dream-tmp-' + [guid]::NewGuid().ToString('N') + '.css')
+        Assert-DreamSkinNoReparseComponents -Path $temporaryCss
+        Copy-DreamSkinThemeFile -Source $safeCssSource -Destination $temporaryCss
+        Assert-DreamSkinSafeCssFile -Path $temporaryCss
+      }
+      Assert-DreamSkinNoReparseComponents -Path $target
+      Assert-DreamSkinNoReparseComponents -Path $temporary
+      Copy-DreamSkinThemeFile -Source $source -Destination $temporary
+      Assert-DreamSkinNoReparseComponents -Path $temporary
+      Assert-DreamSkinImageFile -Path $temporary
+      Copy-DreamSkinThemeFile -Source $temporary -Destination $target
+      Assert-DreamSkinNoReparseComponents -Path $target
+      Assert-DreamSkinImageFile -Path $target
+      $Theme | Add-Member -NotePropertyName image -NotePropertyValue $imageName -Force
+      if ($Name) { $Theme | Add-Member -NotePropertyName name -NotePropertyValue $Name -Force }
+      $Theme = Normalize-DreamSkinThemeContract -Theme $Theme
+      $activeCss = Join-Path $paths.Active 'theme.css'
+      Assert-DreamSkinNoReparseComponents -Path $activeCss
+      if ($temporaryCss) {
+        Copy-DreamSkinThemeFile -Source $temporaryCss -Destination $activeCss
+        [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($temporaryCss)
+        $temporaryCss = $null
+        Assert-DreamSkinSafeCssFile -Path $activeCss
+      } else {
+        [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($activeCss)
+      }
+      Write-DreamSkinTheme -ThemeDirectory $paths.Active -Theme $Theme
+    } finally {
+      [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($temporary)
+      if ($temporaryCss) { [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($temporaryCss) }
     }
-    Write-DreamSkinTheme -ThemeDirectory $paths.Active -Theme $Theme
-  } finally {
-    Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
-    if ($temporaryCss) { Remove-Item -LiteralPath $temporaryCss -Force -ErrorAction SilentlyContinue }
-  }
-  $sameImage = $oldImage -and ([System.IO.Path]::GetFullPath($oldImage) -ieq [System.IO.Path]::GetFullPath($target))
-  if ($oldImage -and -not $sameImage -and
-    (Test-DreamSkinThemePathWithin -Path $oldImage -Root $paths.Active)) {
-    Remove-Item -LiteralPath $oldImage -Force -ErrorAction SilentlyContinue
-  }
-  $imageArchive = Join-Path $paths.Images $imageName
-  Assert-DreamSkinNoReparseComponents -Path $imageArchive
-  Copy-Item -LiteralPath $target -Destination $imageArchive -Force
-  Assert-DreamSkinNoReparseComponents -Path $imageArchive
-  Assert-DreamSkinImageFile -Path $imageArchive
-  return Read-DreamSkinTheme -ThemeDirectory $paths.Active
+    $sameImage = $oldImage -and ([System.IO.Path]::GetFullPath($oldImage) -ieq [System.IO.Path]::GetFullPath($target))
+    if ($oldImage -and -not $sameImage -and
+      (Test-DreamSkinThemePathWithin -Path $oldImage -Root $paths.Active)) {
+      [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($oldImage)
+    }
+    $imageArchive = Join-Path $paths.Images $imageName
+    Assert-DreamSkinNoReparseComponents -Path $imageArchive
+    Copy-DreamSkinThemeFile -Source $target -Destination $imageArchive
+    Assert-DreamSkinNoReparseComponents -Path $imageArchive
+    Assert-DreamSkinImageFile -Path $imageArchive
+    return Read-DreamSkinTheme -ThemeDirectory $paths.Active
+  } finally { foreach ($lease in $leases) { $lease.Dispose() } }
 }
 
 function Set-DreamSkinActiveThemeImage {
@@ -840,26 +870,31 @@ function Save-DreamSkinCurrentTheme {
   $id = (Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
   $destination = Join-Path $paths.Saved $id
   Ensure-DreamSkinManagedDirectory -Path $destination -Root $paths.Root
-  $extension = [System.IO.Path]::GetExtension($active.ImagePath).ToLowerInvariant()
-  $imageName = 'art' + $extension
-  $destinationImage = Join-Path $destination $imageName
-  Assert-DreamSkinNoReparseComponents -Path $destinationImage
-  Copy-Item -LiteralPath $active.ImagePath -Destination $destinationImage -Force
-  Assert-DreamSkinNoReparseComponents -Path $destinationImage
-  Assert-DreamSkinImageFile -Path $destinationImage
-  $theme = $active.Theme | ConvertTo-Json -Depth 8 | ConvertFrom-Json
-  $theme.id = $id
-  $theme.name = $trimmed
-  $theme.image = $imageName
-  Write-DreamSkinTheme -ThemeDirectory $destination -Theme $theme
-  $activeCss = Join-Path $paths.Active 'theme.css'
-  if (Test-Path -LiteralPath $activeCss -PathType Leaf) {
-    Assert-DreamSkinSafeCssFile -Path $activeCss
-    $savedCss = Join-Path $destination 'theme.css'
-    Copy-Item -LiteralPath $activeCss -Destination $savedCss -Force
-    Assert-DreamSkinSafeCssFile -Path $savedCss
-  }
-  return Read-DreamSkinTheme -ThemeDirectory $destination
+  $leases = [System.Collections.Generic.List[IDisposable]]::new()
+  try {
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $destination))
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $paths.Active))
+    $extension = [System.IO.Path]::GetExtension($active.ImagePath).ToLowerInvariant()
+    $imageName = 'art' + $extension
+    $destinationImage = Join-Path $destination $imageName
+    Assert-DreamSkinNoReparseComponents -Path $destinationImage
+    Copy-DreamSkinThemeFile -Source $active.ImagePath -Destination $destinationImage
+    Assert-DreamSkinNoReparseComponents -Path $destinationImage
+    Assert-DreamSkinImageFile -Path $destinationImage
+    $theme = $active.Theme | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    $theme.id = $id
+    $theme.name = $trimmed
+    $theme.image = $imageName
+    Write-DreamSkinTheme -ThemeDirectory $destination -Theme $theme
+    $activeCss = Join-Path $paths.Active 'theme.css'
+    if (Test-Path -LiteralPath $activeCss -PathType Leaf) {
+      Assert-DreamSkinSafeCssFile -Path $activeCss
+      $savedCss = Join-Path $destination 'theme.css'
+      Copy-DreamSkinThemeFile -Source $activeCss -Destination $savedCss
+      Assert-DreamSkinSafeCssFile -Path $savedCss
+    }
+    return Read-DreamSkinTheme -ThemeDirectory $destination
+  } finally { foreach ($lease in $leases) { $lease.Dispose() } }
 }
 
 function Get-DreamSkinThemeSemanticFingerprint {
@@ -1319,14 +1354,13 @@ function Expand-DreamSkinThemeZipSecurely {
         throw "Theme ZIP entry escaped its extraction directory: $rawName"
       }
       if ($isDirectory) {
-        New-Item -ItemType Directory -Path $destination -Force | Out-Null
-        Assert-DreamSkinNoReparseComponents -Path $destination
+        $entryLease = Get-DreamSkinDirectoryLease -Path $destination -Create
+        $entryLease.Dispose()
         continue
       }
 
       $parent = [System.IO.Path]::GetDirectoryName($destination)
-      New-Item -ItemType Directory -Path $parent -Force | Out-Null
-      Assert-DreamSkinNoReparseComponents -Path $parent
+      $entryLease = Get-DreamSkinDirectoryLease -Path $parent -Create
       $input = $null
       $output = $null
       try {
@@ -1350,6 +1384,7 @@ function Expand-DreamSkinThemeZipSecurely {
       } finally {
         if ($null -ne $output) { $output.Dispose() }
         if ($null -ne $input) { $input.Dispose() }
+        $entryLease.Dispose()
       }
       Assert-DreamSkinNoReparseComponents -Path $destination
     }
@@ -1461,57 +1496,11 @@ function Write-DreamSkinUtf8FileDurably {
     [Parameter(Mandatory = $true)][string]$Path,
     [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content
   )
-  $fullPath = [System.IO.Path]::GetFullPath($Path)
-  $directory = [System.IO.Path]::GetDirectoryName($fullPath)
-  if (-not [System.IO.Directory]::Exists($directory)) {
-    throw 'Durable journal parent directory does not exist.'
-  }
-  $fileName = [System.IO.Path]::GetFileName($fullPath)
-  $operationId = "$PID.$([guid]::NewGuid().ToString('N'))"
-  $temporary = Join-Path $directory ".$fileName.$operationId.tmp"
-  $replacementBackup = Join-Path $directory ".$fileName.$operationId.replace-backup"
-  $encoding = [System.Text.UTF8Encoding]::new($false, $true)
-  $bytes = $encoding.GetBytes($Content)
+  $parent = Get-DreamSkinDirectoryLease -Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)))
   try {
-    $stream = [System.IO.FileStream]::new(
-      $temporary,
-      [System.IO.FileMode]::CreateNew,
-      [System.IO.FileAccess]::Write,
-      [System.IO.FileShare]::None,
-      4096,
-      [System.IO.FileOptions]::WriteThrough
-    )
-    try {
-      $stream.Write($bytes, 0, $bytes.Length)
-      $stream.Flush($true)
-    } finally {
-      $stream.Dispose()
-    }
-    if ([System.IO.File]::Exists($fullPath)) {
-      [System.IO.File]::Replace($temporary, $fullPath, $replacementBackup, $true)
-    } else {
-      [System.IO.File]::Move($temporary, $fullPath)
-    }
-    # Flush the installed file as well as the staging file. This keeps the
-    # journal contents durable across a process fail-fast or system restart.
-    $installed = [System.IO.FileStream]::new(
-      $fullPath,
-      [System.IO.FileMode]::Open,
-      [System.IO.FileAccess]::ReadWrite,
-      [System.IO.FileShare]::Read,
-      4096,
-      [System.IO.FileOptions]::WriteThrough
-    )
-    try { $installed.Flush($true) } finally { $installed.Dispose() }
-  } finally {
-    foreach ($artifact in @($temporary, $replacementBackup)) {
-      try {
-        if ([System.IO.File]::Exists($artifact)) { [System.IO.File]::Delete($artifact) }
-      } catch {
-        try { Write-Warning "Could not remove durable journal artifact '$artifact': $($_.Exception.Message)" } catch {}
-      }
-    }
-  }
+    $bytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($Content)
+    [DreamSkin.Security.ManagedThemeDirectory]::WriteAtomic($Path, $bytes)
+  } finally { $parent.Dispose() }
 }
 
 function Write-DreamSkinThemeReplacementJournal {
@@ -1687,16 +1676,7 @@ function Write-DreamSkinThemeReplacementCommitMarker {
     -Content ($script:DreamSkinThemeReplacementCommitText + "`n")
   Assert-DreamSkinThemeReplacementCommitMarker -Path $Transaction.CommitTemporary `
     -Label 'Temporary theme replacement commit marker'
-  [System.IO.File]::Move($Transaction.CommitTemporary, $Transaction.CommitMarker)
-  $markerStream = [System.IO.FileStream]::new(
-    $Transaction.CommitMarker,
-    [System.IO.FileMode]::Open,
-    [System.IO.FileAccess]::ReadWrite,
-    [System.IO.FileShare]::Read,
-    4096,
-    [System.IO.FileOptions]::WriteThrough
-  )
-  try { $markerStream.Flush($true) } finally { $markerStream.Dispose() }
+  [DreamSkin.Security.ManagedThemeDirectory]::MoveFile($Transaction.CommitTemporary, $Transaction.CommitMarker)
   Assert-DreamSkinThemeReplacementCommitMarker -Path $Transaction.CommitMarker `
     -Label 'Theme replacement commit marker'
 }
@@ -1709,7 +1689,7 @@ function Remove-DreamSkinThemeReplacementCommitArtifactsVerified {
     )) {
     if (-not (Test-Path -LiteralPath $record.Path -ErrorAction Stop)) { continue }
     Assert-DreamSkinThemeReplacementCommitMarker -Path $record.Path -Label $record.Label
-    [System.IO.File]::Delete([System.IO.Path]::GetFullPath($record.Path))
+    [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($record.Path)
     if (Test-Path -LiteralPath $record.Path -ErrorAction Stop) {
       throw "$($record.Label) cleanup was not verified."
     }
@@ -1719,7 +1699,7 @@ function Remove-DreamSkinThemeReplacementCommitArtifactsVerified {
 function Remove-DreamSkinThemeReplacementJournalVerified {
   param([Parameter(Mandatory = $true)][string]$Path)
   Assert-DreamSkinNoReparseComponents -Path $Path
-  [System.IO.File]::Delete([System.IO.Path]::GetFullPath($Path))
+  [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($Path)
   if (Test-Path -LiteralPath $Path -ErrorAction Stop) {
     throw 'Theme replacement journal cleanup was not verified.'
   }
@@ -1727,158 +1707,162 @@ function Remove-DreamSkinThemeReplacementJournalVerified {
 
 function Repair-DreamSkinThemeReplacementTransactions {
   param([Parameter(Mandatory = $true)]$Paths)
-  $journals = @(Get-ChildItem -LiteralPath $Paths.Saved -File -Force -ErrorAction Stop |
-    Where-Object { $_.Name -cmatch '^\.theme-replace-[a-f0-9]{32}\.json$' } |
-    Sort-Object Name)
-  $transactions = [System.Collections.Generic.List[object]]::new()
-  $destinations = [System.Collections.Generic.HashSet[string]]::new(
-    [System.StringComparer]::OrdinalIgnoreCase
-  )
-  foreach ($journalFile in $journals) {
-    $transaction = Read-DreamSkinThemeReplacementJournal `
-      -Paths $Paths -JournalPath $journalFile.FullName
-    if (-not $destinations.Add($transaction.DestinationName)) {
-      throw "Multiple theme replacement transactions target $($transaction.DestinationName)."
-    }
-    $transactions.Add($transaction)
-  }
-
-  foreach ($transaction in $transactions) {
-    $backupFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
-      -Path $transaction.Backup -Label 'the canonical backup'
-    if ($null -ne $backupFingerprint -and
-      $backupFingerprint -cne $transaction.OldFingerprint) {
-      throw 'Theme replacement recovery is ambiguous: the backup fingerprint changed.'
-    }
-
-    $destinationFingerprint = $null
-    $destinationFingerprintError = $null
-    try {
-      $destinationFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
-        -Path $transaction.Destination -Label 'the canonical destination'
-    } catch {
-      # A corrupt, uncommitted candidate must not strand the verified old theme
-      # in its hidden backup. Reparse points and non-directories remain fail-closed.
-      Assert-DreamSkinNoReparseComponents -Path $transaction.Destination
-      if (-not (Test-Path -LiteralPath $transaction.Destination `
-          -PathType Container -ErrorAction Stop)) {
-        throw
+  $leases = [System.Collections.Generic.List[IDisposable]]::new()
+  try {
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $Paths.Saved))
+    $journals = @(Get-ChildItem -LiteralPath $Paths.Saved -File -Force -ErrorAction Stop |
+      Where-Object { $_.Name -cmatch '^\.theme-replace-[a-f0-9]{32}\.json$' } |
+      Sort-Object Name)
+    $transactions = [System.Collections.Generic.List[object]]::new()
+    $destinations = [System.Collections.Generic.HashSet[string]]::new(
+      [System.StringComparer]::OrdinalIgnoreCase
+    )
+    foreach ($journalFile in $journals) {
+      $transaction = Read-DreamSkinThemeReplacementJournal `
+        -Paths $Paths -JournalPath $journalFile.FullName
+      if (-not $destinations.Add($transaction.DestinationName)) {
+        throw "Multiple theme replacement transactions target $($transaction.DestinationName)."
       }
-      $destinationFingerprintError = $_.Exception
+      $transactions.Add($transaction)
     }
 
-    $commitMarkerExists = Test-Path -LiteralPath $transaction.CommitMarker -ErrorAction Stop
-    $commitTemporaryExists = Test-Path -LiteralPath $transaction.CommitTemporary -ErrorAction Stop
-    if ($commitMarkerExists) {
-      if ($transaction.Phase -cne 'committed') {
-        throw 'Theme replacement recovery is ambiguous: commit marker and journal phase disagree.'
+    foreach ($transaction in $transactions) {
+      $backupFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
+        -Path $transaction.Backup -Label 'the canonical backup'
+      if ($null -ne $backupFingerprint -and
+        $backupFingerprint -cne $transaction.OldFingerprint) {
+        throw 'Theme replacement recovery is ambiguous: the backup fingerprint changed.'
+      }
+
+      $destinationFingerprint = $null
+      $destinationFingerprintError = $null
+      try {
+        $destinationFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
+          -Path $transaction.Destination -Label 'the canonical destination'
+      } catch {
+        # A corrupt, uncommitted candidate must not strand the verified old theme
+        # in its hidden backup. Reparse points and non-directories remain fail-closed.
+        Assert-DreamSkinNoReparseComponents -Path $transaction.Destination
+        if (-not (Test-Path -LiteralPath $transaction.Destination `
+            -PathType Container -ErrorAction Stop)) {
+          throw
+        }
+        $destinationFingerprintError = $_.Exception
+      }
+
+      $commitMarkerExists = Test-Path -LiteralPath $transaction.CommitMarker -ErrorAction Stop
+      $commitTemporaryExists = Test-Path -LiteralPath $transaction.CommitTemporary -ErrorAction Stop
+      if ($commitMarkerExists) {
+        if ($transaction.Phase -cne 'committed') {
+          throw 'Theme replacement recovery is ambiguous: commit marker and journal phase disagree.'
+        }
+        if ($commitTemporaryExists) {
+          throw 'Theme replacement recovery is ambiguous: committed transaction retained a temporary marker.'
+        }
+        Assert-DreamSkinThemeReplacementCommitMarker -Path $transaction.CommitMarker `
+          -Label 'Theme replacement commit marker'
+        if ($destinationFingerprintError) { throw $destinationFingerprintError }
+        if ($null -eq $destinationFingerprint) {
+          throw 'Theme replacement recovery is ambiguous: committed destination is missing.'
+        }
+        if ($destinationFingerprint -cne $transaction.NewFingerprint) {
+          throw 'Theme replacement recovery is ambiguous: committed destination fingerprint changed.'
+        }
+        $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
+          -Path $transaction.Stage -Label 'the staged replacement'
+        if ($null -ne $stageFingerprint) {
+          throw 'Theme replacement recovery is ambiguous: committed transaction retained a staged replacement.'
+        }
+        if ($null -ne $backupFingerprint) {
+          Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Backup -Root $Paths.Root
+        }
+        Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
+        Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
+        continue
       }
       if ($commitTemporaryExists) {
-        throw 'Theme replacement recovery is ambiguous: committed transaction retained a temporary marker.'
+        Assert-DreamSkinThemeReplacementCommitMarker -Path $transaction.CommitTemporary `
+          -Label 'Temporary theme replacement commit marker'
       }
-      Assert-DreamSkinThemeReplacementCommitMarker -Path $transaction.CommitMarker `
-        -Label 'Theme replacement commit marker'
-      if ($destinationFingerprintError) { throw $destinationFingerprintError }
+
+      if ($destinationFingerprintError) {
+        if ($backupFingerprint -cne $transaction.OldFingerprint) {
+          throw $destinationFingerprintError
+        }
+        if (Test-Path -LiteralPath $transaction.Stage -ErrorAction Stop) {
+          throw 'Theme replacement recovery is ambiguous: both candidate evidence paths exist.'
+        }
+        [DreamSkin.Security.ManagedThemeDirectory]::Move($transaction.Destination, $transaction.Stage, $null)
+        [DreamSkin.Security.ManagedThemeDirectory]::Move($transaction.Backup, $transaction.Destination, $null)
+        Assert-DreamSkinRestoredThemeFingerprint -Path $transaction.Destination `
+          -ExpectedFingerprint $transaction.OldFingerprint -Label 'Canonical saved theme'
+        throw 'Theme replacement recovery is ambiguous: the published replacement cannot be verified.'
+      }
+
       if ($null -eq $destinationFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: committed destination is missing.'
-      }
-      if ($destinationFingerprint -cne $transaction.NewFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: committed destination fingerprint changed.'
-      }
-      $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
-        -Path $transaction.Stage -Label 'the staged replacement'
-      if ($null -ne $stageFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: committed transaction retained a staged replacement.'
-      }
-      if ($null -ne $backupFingerprint) {
-        Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Backup -Root $Paths.Root
-      }
-      Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
-      Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
-      continue
-    }
-    if ($commitTemporaryExists) {
-      Assert-DreamSkinThemeReplacementCommitMarker -Path $transaction.CommitTemporary `
-        -Label 'Temporary theme replacement commit marker'
-    }
-
-    if ($destinationFingerprintError) {
-      if ($backupFingerprint -cne $transaction.OldFingerprint) {
-        throw $destinationFingerprintError
-      }
-      if (Test-Path -LiteralPath $transaction.Stage -ErrorAction Stop) {
-        throw 'Theme replacement recovery is ambiguous: both candidate evidence paths exist.'
-      }
-      [System.IO.Directory]::Move($transaction.Destination, $transaction.Stage)
-      [System.IO.Directory]::Move($transaction.Backup, $transaction.Destination)
-      Assert-DreamSkinRestoredThemeFingerprint -Path $transaction.Destination `
-        -ExpectedFingerprint $transaction.OldFingerprint -Label 'Canonical saved theme'
-      throw 'Theme replacement recovery is ambiguous: the published replacement cannot be verified.'
-    }
-
-    if ($null -eq $destinationFingerprint) {
-      if ($backupFingerprint -cne $transaction.OldFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: the destination and verified backup are missing.'
-      }
-      [System.IO.Directory]::Move($transaction.Backup, $transaction.Destination)
-      Assert-DreamSkinRestoredThemeFingerprint -Path $transaction.Destination `
-        -ExpectedFingerprint $transaction.OldFingerprint -Label 'Canonical saved theme'
-      # The old canonical is restored before touching the candidate. A corrupt
-      # candidate must never keep the user's verified theme missing.
-      $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
-        -Path $transaction.Stage -Label 'the staged replacement'
-      if ($null -eq $stageFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: the staged replacement is missing.'
-      }
-      if ($stageFingerprint -cne $transaction.NewFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: the staged replacement fingerprint changed.'
-      }
-      Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Stage -Root $Paths.Root
-      Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
-      Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
-      continue
-    }
-
-    if ($null -ne $backupFingerprint) {
-      if ($destinationFingerprint -cne $transaction.NewFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: canonical content does not match the journal.'
-      }
-      if (Test-Path -LiteralPath $transaction.Stage -ErrorAction Stop) {
-        Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Destination -Root $Paths.Root
-      } else {
-        [System.IO.Directory]::Move($transaction.Destination, $transaction.Stage)
-      }
-      [System.IO.Directory]::Move($transaction.Backup, $transaction.Destination)
-      Assert-DreamSkinRestoredThemeFingerprint -Path $transaction.Destination `
-        -ExpectedFingerprint $transaction.OldFingerprint -Label 'Canonical saved theme'
-      $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
-        -Path $transaction.Stage -Label 'the staged replacement'
-      if ($null -eq $stageFingerprint -or
-        $stageFingerprint -cne $transaction.NewFingerprint) {
-        throw 'Theme replacement recovery is ambiguous: the staged replacement fingerprint changed.'
-      }
-      Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Stage -Root $Paths.Root
-      Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
-      Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
-      continue
-    }
-
-    if ($destinationFingerprint -ceq $transaction.OldFingerprint) {
-      $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
-        -Path $transaction.Stage -Label 'the staged replacement'
-      if ($null -ne $stageFingerprint) {
+        if ($backupFingerprint -cne $transaction.OldFingerprint) {
+          throw 'Theme replacement recovery is ambiguous: the destination and verified backup are missing.'
+        }
+        [DreamSkin.Security.ManagedThemeDirectory]::Move($transaction.Backup, $transaction.Destination, $null)
+        Assert-DreamSkinRestoredThemeFingerprint -Path $transaction.Destination `
+          -ExpectedFingerprint $transaction.OldFingerprint -Label 'Canonical saved theme'
+        # The old canonical is restored before touching the candidate. A corrupt
+        # candidate must never keep the user's verified theme missing.
+        $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
+          -Path $transaction.Stage -Label 'the staged replacement'
+        if ($null -eq $stageFingerprint) {
+          throw 'Theme replacement recovery is ambiguous: the staged replacement is missing.'
+        }
         if ($stageFingerprint -cne $transaction.NewFingerprint) {
           throw 'Theme replacement recovery is ambiguous: the staged replacement fingerprint changed.'
         }
         Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Stage -Root $Paths.Root
+        Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
+        Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
+        continue
       }
-      Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
-      Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
-      continue
-    }
 
-    throw 'Theme replacement recovery is ambiguous: canonical content does not match the journal.'
-  }
+      if ($null -ne $backupFingerprint) {
+        if ($destinationFingerprint -cne $transaction.NewFingerprint) {
+          throw 'Theme replacement recovery is ambiguous: canonical content does not match the journal.'
+        }
+        if (Test-Path -LiteralPath $transaction.Stage -ErrorAction Stop) {
+          Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Destination -Root $Paths.Root
+        } else {
+          [DreamSkin.Security.ManagedThemeDirectory]::Move($transaction.Destination, $transaction.Stage, $null)
+        }
+        [DreamSkin.Security.ManagedThemeDirectory]::Move($transaction.Backup, $transaction.Destination, $null)
+        Assert-DreamSkinRestoredThemeFingerprint -Path $transaction.Destination `
+          -ExpectedFingerprint $transaction.OldFingerprint -Label 'Canonical saved theme'
+        $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
+          -Path $transaction.Stage -Label 'the staged replacement'
+        if ($null -eq $stageFingerprint -or
+          $stageFingerprint -cne $transaction.NewFingerprint) {
+          throw 'Theme replacement recovery is ambiguous: the staged replacement fingerprint changed.'
+        }
+        Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Stage -Root $Paths.Root
+        Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
+        Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
+        continue
+      }
+
+      if ($destinationFingerprint -ceq $transaction.OldFingerprint) {
+        $stageFingerprint = Get-DreamSkinThemeReplacementPathFingerprint `
+          -Path $transaction.Stage -Label 'the staged replacement'
+        if ($null -ne $stageFingerprint) {
+          if ($stageFingerprint -cne $transaction.NewFingerprint) {
+            throw 'Theme replacement recovery is ambiguous: the staged replacement fingerprint changed.'
+          }
+          Remove-DreamSkinManagedDirectoryVerified -Path $transaction.Stage -Root $Paths.Root
+        }
+        Remove-DreamSkinThemeReplacementCommitArtifactsVerified -Transaction $transaction
+        Remove-DreamSkinThemeReplacementJournalVerified -Path $transaction.Path
+        continue
+      }
+
+      throw 'Theme replacement recovery is ambiguous: canonical content does not match the journal.'
+    }
+  } finally { foreach ($lease in $leases) { $lease.Dispose() } }
 }
 
 function Invoke-DreamSkinThemeReplacementRecovery {
@@ -1908,15 +1892,20 @@ function Import-DreamSkinThemeZip {
   }
   $mutex = New-DreamSkinThemeImportMutex
   $acquired = $false
+  $leases = [System.Collections.Generic.List[IDisposable]]::new()
   $workRoot = Join-Path $paths.Root ('.theme-import-work-' + [guid]::NewGuid().ToString('N'))
   $publishStage = $null
+  $stageIdentity = $null
   try {
     try { $acquired = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
     if (-not $acquired) { throw 'Another theme import is still running; try again shortly.' }
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $paths.Saved))
     Repair-DreamSkinThemeReplacementTransactions -Paths $paths
     Ensure-DreamSkinManagedDirectory -Path $workRoot -Root $paths.Root
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $workRoot))
     $extractRoot = Join-Path $workRoot 'extracted'
     Ensure-DreamSkinManagedDirectory -Path $extractRoot -Root $paths.Root
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $extractRoot))
     $sourceRoot = Expand-DreamSkinThemeZipSecurely -ArchivePath $ArchivePath `
       -DestinationRoot $extractRoot -ExpectedArchiveBytes $ExpectedArchiveBytes `
       -ExpectedArchiveSha256 $ExpectedArchiveSha256
@@ -1934,6 +1923,7 @@ function Import-DreamSkinThemeZip {
     }
     $validatedRoot = Join-Path $workRoot 'validated'
     Ensure-DreamSkinManagedDirectory -Path $validatedRoot -Root $paths.Root
+    $leases.Add((Get-DreamSkinDirectoryLease -Path $validatedRoot))
     $clientVersion = (Read-DreamSkinUtf8File -Path $versionPath).Trim()
     $packageResult = Invoke-DreamSkinNative -FilePath $node.Path -ArgumentList @(
       $packageValidator, '--source', $sourceRoot, '--stage', $validatedRoot,
@@ -2081,32 +2071,36 @@ function Import-DreamSkinThemeZip {
     }
 
     $publishStage = Join-Path $paths.Saved ('.theme-import-' + [guid]::NewGuid().ToString('N'))
-    Ensure-DreamSkinManagedDirectory -Path $publishStage -Root $paths.Root
-    $imageName = [System.IO.Path]::GetFileName($source.ImagePath)
-    $stagedImage = Join-Path $publishStage $imageName
-    Assert-DreamSkinNoReparseComponents -Path $stagedImage
-    Copy-Item -LiteralPath $source.ImagePath -Destination $stagedImage -Force
-    Assert-DreamSkinImageFile -Path $stagedImage
-    $theme = $source.Theme | ConvertTo-Json -Depth 8 | ConvertFrom-Json
-    $theme.id = $id
-    $theme.image = $imageName
-    Write-DreamSkinTheme -ThemeDirectory $publishStage -Theme $theme
-    foreach ($auxiliaryName in @('theme.css', 'LICENSE.txt')) {
-      $auxiliarySource = Join-Path $sourceRoot $auxiliaryName
-      if (Test-Path -LiteralPath $auxiliarySource -PathType Leaf) {
-        Assert-DreamSkinNoReparseComponents -Path $auxiliarySource
-        $auxiliaryDestination = Join-Path $publishStage $auxiliaryName
-        Copy-Item -LiteralPath $auxiliarySource -Destination $auxiliaryDestination -Force
-        Assert-DreamSkinNoReparseComponents -Path $auxiliaryDestination
+    $stageLease = Get-DreamSkinDirectoryLease -Path $publishStage -Create
+    try {
+      $stageIdentity = $stageLease.Identity
+      $imageName = [System.IO.Path]::GetFileName($source.ImagePath)
+      $stagedImage = Join-Path $publishStage $imageName
+      Assert-DreamSkinNoReparseComponents -Path $stagedImage
+      Copy-DreamSkinThemeFile -Source $source.ImagePath -Destination $stagedImage
+      Assert-DreamSkinImageFile -Path $stagedImage
+      $theme = $source.Theme | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+      $theme.id = $id
+      $theme.image = $imageName
+      Write-DreamSkinTheme -ThemeDirectory $publishStage -Theme $theme
+      foreach ($auxiliaryName in @('theme.css', 'LICENSE.txt')) {
+        $auxiliarySource = Join-Path $sourceRoot $auxiliaryName
+        if (Test-Path -LiteralPath $auxiliarySource -PathType Leaf) {
+          Assert-DreamSkinNoReparseComponents -Path $auxiliarySource
+          $auxiliaryDestination = Join-Path $publishStage $auxiliaryName
+          Copy-DreamSkinThemeFile -Source $auxiliarySource -Destination $auxiliaryDestination
+          Assert-DreamSkinNoReparseComponents -Path $auxiliaryDestination
+        }
       }
-    }
-    $null = Read-DreamSkinTheme -ThemeDirectory $publishStage
-    # Missing/non-string source IDs cannot pass the injector until the stable
-    # fallback ID has been written. This private-stage check remains mandatory
-    # and completes before any existing saved theme is moved or replaced.
-    $stagedPayloadCheck = Invoke-DreamSkinNative -FilePath $node.Path -ArgumentList @(
-      $injector, '--check-payload', '--theme-dir', $publishStage)
-    if ($stagedPayloadCheck.ExitCode -ne 0) { throw 'Imported theme failed final payload validation.' }
+      $null = Read-DreamSkinTheme -ThemeDirectory $publishStage
+      # Missing/non-string source IDs cannot pass the injector until the stable
+      # fallback ID has been written. This private-stage check remains mandatory
+      # and completes before any existing saved theme is moved or replaced.
+      $stagedPayloadCheck = Invoke-DreamSkinNative -FilePath $node.Path -ArgumentList @(
+        $injector, '--check-payload', '--theme-dir', $publishStage)
+      if ($stagedPayloadCheck.ExitCode -ne 0) { throw 'Imported theme failed final payload validation.' }
+
+    } finally { $stageLease.Dispose() }
 
     $destination = Join-Path $paths.Saved $id
     $backup = $null
@@ -2134,12 +2128,12 @@ function Import-DreamSkinThemeZip {
         $replacementTransaction = Read-DreamSkinThemeReplacementJournal `
           -Paths $paths -JournalPath $replacementJournalPath
         Assert-DreamSkinNoReparseComponents -Path $destination
-        [System.IO.Directory]::Move($destination, $backup)
+        [DreamSkin.Security.ManagedThemeDirectory]::Move($destination, $backup, $null)
         $replacementJournal.phase = 'old-moved'
         Write-DreamSkinThemeReplacementJournal -Paths $paths `
           -JournalPath $replacementJournalPath -Journal $replacementJournal
       }
-      [System.IO.Directory]::Move($publishStage, $destination)
+      [DreamSkin.Security.ManagedThemeDirectory]::MoveValidatedDirectory($publishStage, $destination, $stageIdentity)
       $publishedDestination = $true
       $publishStage = $null
       if ($replacementJournal) {
@@ -2166,8 +2160,8 @@ function Import-DreamSkinThemeZip {
           if (Test-Path -LiteralPath $destination -ErrorAction Stop) {
             Assert-DreamSkinNoReparseComponents -Path $destination
             $quarantine = Join-Path $paths.Saved ('.theme-failed-' + [guid]::NewGuid().ToString('N'))
-            [System.IO.Directory]::Move($destination, $quarantine)
-            Remove-DreamSkinManagedDirectoryVerified -Path $quarantine -Root $paths.Root
+            [DreamSkin.Security.ManagedThemeDirectory]::MoveValidatedDirectory($destination, $quarantine, $stageIdentity)
+            Remove-DreamSkinManagedDirectoryVerified -Path $quarantine -Root $paths.Root -ExpectedIdentity $stageIdentity
           }
           if (Test-Path -LiteralPath $destination -ErrorAction Stop) {
             throw 'published destination remains'
@@ -2182,7 +2176,7 @@ function Import-DreamSkinThemeZip {
           $destinationExists = Test-Path -LiteralPath $destination -ErrorAction Stop
           if ($backupExists) {
             if ($destinationExists) { throw 'new destination remains' }
-            [System.IO.Directory]::Move($backup, $destination)
+            [DreamSkin.Security.ManagedThemeDirectory]::Move($backup, $destination, $null)
           }
           if (Test-Path -LiteralPath $backup -ErrorAction Stop) {
             throw 'replacement backup remains after restore'
@@ -2245,7 +2239,7 @@ function Import-DreamSkinThemeZip {
       try {
         Assert-DreamSkinNoReparseComponents -Path $legacy.Directory
         if (-not (Test-Path -LiteralPath $legacy.Directory -PathType Container)) { continue }
-        [System.IO.Directory]::Move($legacy.Directory, $cleanupBackup)
+        [DreamSkin.Security.ManagedThemeDirectory]::Move($legacy.Directory, $cleanupBackup, $null)
         Remove-DreamSkinManagedDirectoryVerified -Path $cleanupBackup -Root $paths.Root
       } catch {
         $null = $cleanupErrors.Add($_.Exception.Message)
@@ -2280,14 +2274,18 @@ function Import-DreamSkinThemeZip {
       Path = $destination
     }
   } finally {
-    if ($publishStage -and (Test-Path -LiteralPath $publishStage)) {
-      Remove-Item -LiteralPath $publishStage -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($lease in $leases) { $lease.Dispose() }
+    try {
+      if ($publishStage -and $stageIdentity -and (Test-Path -LiteralPath $publishStage)) {
+        Remove-DreamSkinManagedDirectoryVerified -Path $publishStage -Root $paths.Root -ExpectedIdentity $stageIdentity
+      }
+      if (Test-Path -LiteralPath $workRoot) {
+        Remove-DreamSkinManagedDirectoryVerified -Path $workRoot -Root $paths.Root
+      }
+    } finally {
+      if ($acquired) { try { $mutex.ReleaseMutex() } catch {} }
+      $mutex.Dispose()
     }
-    if (Test-Path -LiteralPath $workRoot) {
-      Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    if ($acquired) { try { $mutex.ReleaseMutex() } catch {} }
-    $mutex.Dispose()
   }
 }
 

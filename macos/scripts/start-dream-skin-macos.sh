@@ -130,15 +130,13 @@ if [ "$DEBUG_READY" = "false" ]; then
   PORT="$(select_available_port "$PORT")"
   printf 'Launching ChatGPT with skin debug port %s…\n' "$PORT" >&2
   launch_codex_with_cdp "$PORT"
-  # Start probing immediately instead of waiting for the native window to finish loading.
-  if [ "$FOREGROUND_INJECTOR" != "true" ]; then
-    INJECTOR_PID="$(launch_injector_daemon "$PORT")"
-  fi
   if ! wait_for_cdp "$PORT"; then
     [ -z "$INJECTOR_PID" ] || /bin/kill -TERM "$INJECTOR_PID" 2>/dev/null || true
     fail "ChatGPT did not expose a verified loopback CDP endpoint on port $PORT within 45 seconds. See $APP_LOG and $APP_ERROR_LOG"
   fi
 fi
+
+BROWSER_ID="$(capture_browser_id "$PORT")" || fail "Could not bind the verified ChatGPT browser."
 
 # LaunchServices activation reaches the already-running, identity-bound App.
 # Do not use -n here: a second instance can arrive before ChatGPT has registered
@@ -146,7 +144,7 @@ fi
 activate_codex_window
 
 if [ "$FOREGROUND_INJECTOR" = "true" ]; then
-  exec "$NODE" "$INJECTOR" --watch --port "$PORT" --theme-dir "$THEME_DIR" \
+  exec "$NODE" "$INJECTOR" --watch --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$BROWSER_ID" \
     --operation-state "$OPERATION_STATE_PATH" --operation-ack "$OPERATION_ACK_PATH"
 fi
 
@@ -170,7 +168,7 @@ cleanup_verify_output() {
 # Cold launches can expose a verified CDP target before the renderer has
 # painted the shell. Keep the watcher alive while verification waits for the
 # first stable frame instead of treating that normal boot window as failure.
-if "$NODE" "$INJECTOR" --verify --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 60000 >"$VERIFY_OUTPUT" 2>/dev/null; then
+if "$NODE" "$INJECTOR" --verify --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$BROWSER_ID" --timeout-ms 60000 >"$VERIFY_OUTPUT" 2>/dev/null; then
   verify_code=0
 else
   verify_code=$?
@@ -182,12 +180,12 @@ if [ "$verify_code" -ne 0 ]; then
   # the watcher first connected.
   activate_codex_window
   if [ -n "$OPERATION_TOKEN" ]; then
-    "$NODE" "$INJECTOR" --once --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 60000 \
+    "$NODE" "$INJECTOR" --once --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$BROWSER_ID" --timeout-ms 60000 \
       --operation-token "$OPERATION_TOKEN" >/dev/null 2>&1 || true
   else
-    "$NODE" "$INJECTOR" --once --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 60000 >/dev/null 2>&1 || true
+    "$NODE" "$INJECTOR" --once --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$BROWSER_ID" --timeout-ms 60000 >/dev/null 2>&1 || true
   fi
-  if "$NODE" "$INJECTOR" --verify --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 60000 >"$VERIFY_OUTPUT" 2>/dev/null; then
+  if "$NODE" "$INJECTOR" --verify --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$BROWSER_ID" --timeout-ms 60000 >"$VERIFY_OUTPUT" 2>/dev/null; then
     verify_code=0
   else
     verify_code=$?

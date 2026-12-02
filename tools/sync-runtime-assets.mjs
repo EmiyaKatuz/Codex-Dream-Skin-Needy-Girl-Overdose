@@ -85,9 +85,28 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   } else {
     try {
       const resolved = path.resolve(imagePath);
-      const bytes = await fs.readFile(resolved);
+      const handle = await fs.open(resolved, "r");
+      let bytes;
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size < 1 || stat.size > 10 * 1024 * 1024) {
+          throw new Error("Theme image must be between 1 byte and 10 MiB");
+        }
+        bytes = Buffer.alloc(stat.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (bytesRead === 0) throw new Error("Theme image changed during validation");
+          offset += bytesRead;
+        }
+        if ((await handle.stat()).size !== bytes.length) throw new Error("Theme image changed during validation");
+      } finally {
+        await handle.close();
+      }
       const metadata = readImageMetadata(bytes, path.extname(resolved));
       if (!metadata) throw new Error("Image metadata is invalid or exceeds the 16384px / 50MP safety limit");
+      const { verifyImageDecode } = await import("../assets/decode-theme-image.mjs");
+      await verifyImageDecode(bytes, metadata);
       console.log(JSON.stringify(metadata));
     } catch (error) {
       console.error(error?.message ?? String(error));
@@ -142,6 +161,14 @@ const sourceImageMetadata = await fs.readFile(
   "utf8",
 );
 const outputs = [
+  ...await Promise.all(["decode-theme-image.mjs", "image-decoder.wasm", "image-decoder-LICENSE.txt"].map(async (name) => ({
+    content: await fs.readFile(path.join(projectRoot, "runtime", name)),
+    paths: ["macos", "windows", "linux"].map((platform) => `${platform}/assets/${name}`),
+  }))),
+  {
+    content: await fs.readFile(path.join(projectRoot, "runtime", "cdp-browser-session.mjs"), "utf8"),
+    paths: ["macos/assets/cdp-browser-session.mjs", "linux/assets/cdp-browser-session.mjs"],
+  },
   {
     content: await fs.readFile(path.join(projectRoot, "runtime", "theme-preferences.mjs"), "utf8"),
     paths: ["macos/assets/theme-preferences.mjs", "windows/assets/theme-preferences.mjs", "linux/assets/theme-preferences.mjs"],
@@ -192,7 +219,7 @@ const outputs = [
     ],
   },
   {
-    content: sourceThemePackageValidator,
+    content: sourceThemePackageValidator.replace('from "./image-metadata.mjs"', 'from "../scripts/image-metadata.mjs"'),
     paths: [
       "macos/assets/theme-package-validator.mjs",
       "windows/assets/theme-package-validator.mjs",
@@ -221,7 +248,7 @@ const outputs = [
   },
   {
     content: sourceImageMetadata,
-    paths: ["macos/scripts/image-metadata.mjs"],
+    paths: ["macos/scripts/image-metadata.mjs", "linux/scripts/image-metadata.mjs"],
   },
   {
     content: compileWindowsImageMetadata(sourceImageMetadata),
@@ -234,8 +261,8 @@ for (const output of outputs) {
   for (const relativePath of output.paths) {
     const outputPath = path.join(projectRoot, relativePath);
     if (checkOnly) {
-      const current = await fs.readFile(outputPath, "utf8").catch(() => null);
-      if (current !== output.content) {
+      const current = await fs.readFile(outputPath).catch(() => null);
+      if (!current?.equals(Buffer.from(output.content))) {
         console.error(`out-of-date=${relativePath}`);
         mismatches += 1;
       }

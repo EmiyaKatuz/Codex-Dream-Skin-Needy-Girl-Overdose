@@ -147,54 +147,35 @@ final class CoreTests: XCTestCase {
   }
 
   func testCommunityThemeMetadataValidatesIdentityAndBounds() throws {
-    let json = #"{"id":"ver_1234abcd","themeId":"theme-one","name":"Paper","version":"1.2.3","authorDisplayName":"Author","license":"MIT","packageSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","packageBytes":2048,"applyCompatible":true}"#
-    let metadata = try JSONDecoder().decode(CommunityThemeMetadata.self, from: Data(json.utf8))
-    XCTAssertEqual(try metadata.validated(expectedVersionID: "ver_1234abcd"), metadata)
-    XCTAssertThrowsError(try metadata.validated(expectedVersionID: "ver_deadbeef"))
-
-    let oversized = CommunityThemeMetadata(
-      id: metadata.id,
-      themeId: metadata.themeId,
-      name: metadata.name,
-      version: metadata.version,
-      authorDisplayName: metadata.authorDisplayName,
-      license: metadata.license,
-      packageSha256: metadata.packageSha256,
-      packageBytes: CommunityThemeContract.maximumPackageBytes + 1,
-      applyCompatible: true
-    )
-    XCTAssertThrowsError(try oversized.validated(expectedVersionID: metadata.id))
-
-    let legacy = CommunityThemeMetadata(
-      id: metadata.id,
-      themeId: metadata.themeId,
-      name: metadata.name,
-      version: metadata.version,
-      authorDisplayName: metadata.authorDisplayName,
-      license: metadata.license,
-      packageSha256: metadata.packageSha256,
-      packageBytes: metadata.packageBytes,
-      applyCompatible: false
-    )
-    XCTAssertThrowsError(try legacy.validated(expectedVersionID: metadata.id)) { error in
-      XCTAssertEqual(error as? CommunityThemeContractError, .incompatiblePackage)
+    let json = #"{"id":"ver_1234abcd","themeId":"theme-one","name":"Paper","version":"1.2.3","authorDisplayName":"Author","license":"MIT","packageSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","packageBytes":2048,"approved":true,"applyCompatible":true}"#
+    func parse(_ source: String, id: String = "ver_1234abcd") throws -> CommunityThemeMetadata {
+      try CommunityThemeMetadata.parse(Data(source.utf8), expectedVersionID: id)
     }
 
-    let missingCompatibility = json.replacingOccurrences(of: #","applyCompatible":true"#, with: "")
-    XCTAssertThrowsError(
-      try JSONDecoder().decode(CommunityThemeMetadata.self, from: Data(missingCompatibility.utf8))
-    )
-    let oversizedVersion = json.replacingOccurrences(
-      of: #""version":"1.2.3""#,
-      with: #""version":"111111111111111111111111111111111.2.3""#
-    )
-    let oversizedVersionMetadata = try JSONDecoder().decode(
-      CommunityThemeMetadata.self,
-      from: Data(oversizedVersion.utf8)
-    )
-    XCTAssertThrowsError(
-      try oversizedVersionMetadata.validated(expectedVersionID: oversizedVersionMetadata.id)
-    )
+    XCTAssertTrue(try parse(json).approved)
+    XCTAssertThrowsError(try parse(json, id: "ver_deadbeef"))
+    XCTAssertThrowsError(try parse(json.replacingOccurrences(of: "2048", with: "33554433")))
+    XCTAssertThrowsError(try parse(json.replacingOccurrences(of: "2048", with: "2048.0")))
+    XCTAssertThrowsError(try parse(json.replacingOccurrences(of: "1.2.3", with: String(repeating: "1", count: 32) + ".2.3")))
+
+    let incompatible = json.replacingOccurrences(of: #""applyCompatible":true"#, with: #""applyCompatible":false"#)
+    XCTAssertThrowsError(try parse(incompatible)) { error in
+      XCTAssertEqual(error as? CommunityThemeContractError, .incompatiblePackage)
+    }
+    let unapproved = json.replacingOccurrences(of: #""approved":true"#, with: #""approved":false"#)
+    XCTAssertThrowsError(try parse(unapproved)) { error in
+      XCTAssertEqual(error as? CommunityThemeContractError, .unapprovedPackage)
+    }
+    for replacement in [
+      "", #","approved":"true""#, #","approved":1"#, #","Approved":true"#,
+      #","approved":false,"approved":true"#, #","approved":true,"Approved":true"#,
+      #","approv\u0065d":false,"approved":true"#, #","approved":true,"extra":42"#
+    ] {
+      XCTAssertThrowsError(try parse(json.replacingOccurrences(of: #","approved":true"#, with: replacement)))
+    }
+    XCTAssertThrowsError(try parse(json.replacingOccurrences(of: #","applyCompatible":true"#, with: "")))
+    let escaped = json.replacingOccurrences(of: "Paper", with: #"Paper: \"a,b\""#)
+    XCTAssertEqual(try parse(escaped).name, #"Paper: "a,b""#)
 
     for unsafeName in [
       "Paper\u{061C}txt",
@@ -202,18 +183,7 @@ final class CoreTests: XCTestCase {
       "Paper\u{2028}SHA-256: forged",
       "Paper\u{2066}txt\u{2069}"
     ] {
-      let unsafe = CommunityThemeMetadata(
-        id: metadata.id,
-        themeId: metadata.themeId,
-        name: unsafeName,
-        version: metadata.version,
-        authorDisplayName: metadata.authorDisplayName,
-        license: metadata.license,
-        packageSha256: metadata.packageSha256,
-        packageBytes: metadata.packageBytes,
-        applyCompatible: true
-      )
-      XCTAssertThrowsError(try unsafe.validated(expectedVersionID: metadata.id), unsafeName)
+      XCTAssertThrowsError(try parse(json.replacingOccurrences(of: "Paper", with: unsafeName)), unsafeName)
     }
   }
 

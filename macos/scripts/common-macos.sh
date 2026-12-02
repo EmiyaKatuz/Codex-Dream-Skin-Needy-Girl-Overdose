@@ -30,6 +30,7 @@ CODEX_APP_JOB_LABEL="com.openai.codex-dream-skin-studio.app"
 INJECTOR_JOB_LABEL="com.openai.codex-dream-skin-studio.injector"
 EXPECTED_CODEX_TEAM_ID="2DC432GLL2"
 EXPECTED_CODEX_REQUIREMENT="anchor apple generic and certificate leaf[subject.OU] = \"$EXPECTED_CODEX_TEAM_ID\""
+BROWSER_ID=""
 SKIN_VERSION="1.9.1"
 DREAM_SKIN_VALIDATED_RUNTIME_PID=""
 DREAM_SKIN_VALIDATED_RUNTIME_BUNDLE=""
@@ -95,7 +96,6 @@ write_operation_state() {
   local current_updated_at=""
   local current_age=0
   local current_ttl=0
-  local temporary=""
   local updated_at=""
   local lock_path=""
   local lock_mtime=""
@@ -124,7 +124,7 @@ write_operation_state() {
     now="$(/bin/date +%s)"
     case "$lock_mtime" in
       ''|*[!0-9]*) ;;
-      *) [ $((now - lock_mtime)) -le 5 ] || /bin/rm -rf "$lock_path" ;;
+      *) [ $((now - lock_mtime)) -le 5 ] || /bin/rmdir "$lock_path" ;;
     esac
     /bin/sleep 0.02
   done
@@ -152,22 +152,22 @@ write_operation_state() {
       ;;
   esac
   if [ "$result" -eq 0 ]; then
-    temporary="$OPERATION_STATE_PATH.$$.tmp"
     updated_at="$(/bin/date +%s)"
-    /bin/rm -f "$temporary"
-    if ! /usr/bin/plutil -create xml1 "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert status -string "$status" "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert message -string "$message" "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert operationToken -string "$operation_token" "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert updatedAt -integer "$updated_at" "$temporary" >/dev/null 2>&1; then
-      /bin/rm -f "$temporary"
-      result=1
-    else
-      /bin/chmod 600 "$temporary"
-      /bin/mv -f "$temporary" "$OPERATION_STATE_PATH" || result=1
-    fi
+    /usr/bin/perl -MFile::Temp=tempfile -MFcntl=O_RDONLY,O_DIRECTORY,O_NOFOLLOW -e '
+      my ($root, $status, $message, $token, $time) = @ARGV;
+      sysopen(my $directory, $root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or die;
+      chdir($directory) or die;
+      my ($file, $temporary) = tempfile(".operation-state-XXXXXXXX", DIR => ".", UNLINK => 1);
+      for ($status, $message, $token) { s/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g; }
+      print {$file} qq{<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>},
+        "<key>status</key><string>$status</string><key>message</key><string>$message</string>",
+        "<key>operationToken</key><string>$token</string><key>updatedAt</key><integer>$time</integer>",
+        "</dict></plist>\n" or die;
+      close($file) or die;
+      rename($temporary, "operation-state.plist") or die;
+    ' "$STATE_ROOT" "$status" "$message" "$operation_token" "$updated_at" || result=1
   fi
-  /bin/rm -rf "$lock_path"
+  /bin/rmdir "$lock_path"
   return "$result"
 }
 
@@ -184,7 +184,7 @@ begin_client_operation() {
   [ -n "$token" ] || token="$(new_operation_token)"
   operation_token_is_valid "$token" || return 1
   token="$("$NODE" "$INJECTOR" --begin-operation --operation-kind "$kind" \
-    --operation-token "$token" --port "$port" --timeout-ms "$timeout_ms" \
+    --operation-token "$token" --port "$port" --browser-id "$(session_browser_id "$port")" --timeout-ms "$timeout_ms" \
     2>>"$INJECTOR_ERROR_LOG")" || return 1
   operation_token_is_valid "$token" || return 1
   /usr/bin/printf '%s\n' "$token"
@@ -201,7 +201,7 @@ finish_client_operation() {
   [ -n "${NODE:-}" ] && [ -x "$NODE" ] || return 1
   "$NODE" "$INJECTOR" --finish-operation --operation-ui-state "$state" \
     --operation-message "$message" --operation-token "$token" \
-    --port "$port" --timeout-ms "$timeout_ms" 2>>"$INJECTOR_ERROR_LOG"
+    --port "$port" --browser-id "$(session_browser_id "$port")" --timeout-ms "$timeout_ms" 2>>"$INJECTOR_ERROR_LOG"
 }
 
 # Seed bundled preset packs into the user's themes/ library so a fresh install
@@ -540,6 +540,39 @@ port_belongs_to_codex() {
   [ "$found" = "true" ]
 }
 
+# Match both ends of this injector's established IPv4 loopback connection.
+# The server-side socket remains bound to its owning process after the handshake.
+verified_browser_peer() {
+  local port="$1" injector_pid="$2" client peer owner
+  client="$(/usr/sbin/lsof -nP -a -p "$injector_pid" -iTCP -sTCP:ESTABLISHED -Fn 2>/dev/null |
+    /usr/bin/awk -v remote="127.0.0.1:$port" -F '->' '$2 == remote && $1 ~ /^n127[.]0[.]0[.]1:[0-9]+$/ {print substr($1,2)}')" || return 1
+  [[ "$client" =~ ^127\.0\.0\.1:[0-9]+$ ]] || return 1
+  peer="n127.0.0.1:$port->$client"
+  owner="$(/usr/sbin/lsof -nP -iTCP:"$port" -sTCP:ESTABLISHED -Fpn 2>/dev/null |
+    /usr/bin/awk -v peer="$peer" '/^p/{pid=substr($0,2)} $0==peer{print pid}')" || return 1
+  [[ "$owner" =~ ^[0-9]+$ ]] && pid_is_codex_descendant "$owner"
+}
+
+capture_browser_id() {
+  local port="$1" id
+  port_belongs_to_codex "$port" || return 1
+  id="$("$NODE" "$PROJECT_ROOT/assets/cdp-browser-session.mjs" "$port")" || return 1
+  port_belongs_to_codex "$port" || return 1
+  printf '%s\n' "$id"
+}
+
+session_browser_id() {
+  local port="$1" saved_id=""
+  if [ -n "$BROWSER_ID" ]; then printf '%s\n' "$BROWSER_ID"; return; fi
+  if [ -f "$STATE_PATH" ] && [ "$(state_field port)" = "$port" ]; then
+    saved_id="$(state_field browserId)" || return 1
+  fi
+  if [ -n "$saved_id" ]; then printf '%s\n' "$saved_id"; return; fi
+  # Prior versions stored only the port. Bind their first operation to an
+  # owner-verified browser; the next start persists its browser ID.
+  capture_browser_id "$port"
+}
+
 # Cheap: can we talk to a loopback DevTools HTTP endpoint?
 cdp_http_ready() {
   local port="$1"
@@ -586,11 +619,7 @@ wait_for_cdp() {
 state_field() {
   local key="$1"
   ensure_node_runtime
-  "$NODE" -e '
-    const fs = require("node:fs");
-    const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[process.argv[2]];
-    if (value !== undefined && value !== null) process.stdout.write(String(value));
-  ' "$STATE_PATH" "$key"
+  /usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$STATE_PATH" field "$key"
 }
 
 write_state() {
@@ -606,13 +635,14 @@ write_state() {
   local team="${CODEX_TEAM_ID:-}"
   "$NODE" -e '
     const fs = require("node:fs");
-    const [file, version, port, pid, startedAt, injector, node, nodeVersion, bundle, exe, appVersion, teamId, root, themeDir, codexPid, arch, session] = process.argv.slice(1);
+    const [file, version, port, pid, startedAt, injector, node, nodeVersion, bundle, exe, appVersion, teamId, root, themeDir, codexPid, arch, session, browserId] = process.argv.slice(1);
     const state = {
       schemaVersion: 4,
       platform: `darwin-${arch}`,
       skinVersion: version,
       injectorProtocol: 3,
       port: Number(port),
+      browserId,
       injectorPid: Number(pid),
       injectorStartedAt: startedAt,
       injectorPath: injector,
@@ -640,15 +670,17 @@ write_state() {
     const temporary = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(temporary, file);
-  ' "$STATE_PATH" "$SKIN_VERSION" "$port" "$injector_pid" "$injector_started_at" "$INJECTOR" "$NODE" "$node_ver" "$bundle" "$exe" "$app_ver" "$team" "$PROJECT_ROOT" "$THEME_DIR" "$codex_pid" "$(/usr/bin/uname -m)" "$session"
+  ' "$STATE_PATH" "$SKIN_VERSION" "$port" "$injector_pid" "$injector_started_at" "$INJECTOR" "$NODE" "$node_ver" "$bundle" "$exe" "$app_ver" "$team" "$PROJECT_ROOT" "$THEME_DIR" "$codex_pid" "$(/usr/bin/uname -m)" "$session" "$BROWSER_ID"
 }
 
 mark_state_active() {
   [ -f "$STATE_PATH" ] || return 1
+  local snapshot
+  snapshot="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$STATE_PATH" state)" || return 1
   "$NODE" -e '
     const fs = require("node:fs");
     const [file, themeDir] = process.argv.slice(1);
-    const state = JSON.parse(fs.readFileSync(file, "utf8"));
+    const state = JSON.parse(fs.readFileSync(0, "utf8"));
     const theme = JSON.parse(fs.readFileSync(`${themeDir}/theme.json`, "utf8"));
     state.session = "active";
     state.appliedThemeId = String(theme.id || "");
@@ -660,21 +692,23 @@ mark_state_active() {
     const temporary = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(temporary, file);
-  ' "$STATE_PATH" "$THEME_DIR"
+  ' "$STATE_PATH" "$THEME_DIR" <<< "$snapshot"
 }
 
 mark_state_stale() {
   [ -f "$STATE_PATH" ] || return 0
+  local snapshot
+  snapshot="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$STATE_PATH" state)" || return 1
   "$NODE" -e '
     const fs = require("node:fs");
     const file = process.argv[1];
-    const state = JSON.parse(fs.readFileSync(file, "utf8"));
+    const state = JSON.parse(fs.readFileSync(0, "utf8"));
     state.session = "stale";
     state.updatedAt = new Date().toISOString();
     const temporary = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(temporary, file);
-  ' "$STATE_PATH"
+  ' "$STATE_PATH" <<< "$snapshot"
 }
 
 stop_recorded_injector() {
@@ -775,7 +809,7 @@ launch_injector_daemon() {
   # SwiftBar may terminate background children when a click action finishes.
   # A submitted user job owns the watcher independently of that action.
   if /bin/launchctl submit -l "$INJECTOR_JOB_LABEL" -o "$INJECTOR_LOG" -e "$INJECTOR_ERROR_LOG" -- \
-    "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" \
+    "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" --browser-id "$BROWSER_ID" \
     --operation-state "$OPERATION_STATE_PATH" --operation-ack "$OPERATION_ACK_PATH" \
     >/dev/null 2>&1; then
     while [ "$SECONDS" -lt "$deadline" ]; do
@@ -791,7 +825,7 @@ launch_injector_daemon() {
   fi
 
   # Fallback for systems where launchctl submit is unavailable.
-  /usr/bin/nohup "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" \
+  /usr/bin/nohup "$NODE" "$INJECTOR" --watch --port "$port" --theme-dir "$THEME_DIR" --browser-id "$BROWSER_ID" \
     --operation-state "$OPERATION_STATE_PATH" --operation-ack "$OPERATION_ACK_PATH" \
     >>"$INJECTOR_LOG" 2>>"$INJECTOR_ERROR_LOG" &
   pid="$!"
@@ -833,19 +867,20 @@ hot_reapply_theme() {
   # endpoint already verified as belonging to the official Codex process.
   ensure_node_runtime || return 1
   verified_cdp_endpoint "$port" || return 1
+  BROWSER_ID="$(session_browser_id "$port")" || return 1
   [ -n "$operation_token" ] || operation_token="$(new_operation_token)"
   write_operation_state applying "$(dreamskin_text applying_selected_theme)" "$operation_token" || return 1
   operation_args=(--operation-token "$operation_token")
 
   injector_protocol="$(state_field injectorProtocol 2>/dev/null || true)"
   injector_mode="$(state_field injectorMode 2>/dev/null || true)"
-  if [ "$injector_protocol" = "2" ] || [ "$injector_protocol" = "3" ]; then
-    inj_pid="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v inj="$INJECTOR" -v port="$port" '
-      index($0, inj) && index($0, "--watch") && index($0, "--port " port " --theme-dir ") { print $1; exit }
+  if [ "$injector_protocol" = "3" ] && [ "$(state_field browserId)" = "$BROWSER_ID" ]; then
+    inj_pid="$(/bin/ps -axo pid=,command= | /usr/bin/awk -v inj="$INJECTOR" -v port="$port" -v browser="$BROWSER_ID" '
+      index($0, inj) && index($0, "--watch") && index($0, "--browser-id " browser " ") && index($0, "--port " port " --theme-dir ") { print $1; exit }
     ')"
   fi
   if ! "$NODE" "$INJECTOR" --once --port "$port" --theme-dir "$THEME_DIR" \
-    --timeout-ms "$timeout_ms" "${operation_args[@]}" >/dev/null 2>&1; then
+    --browser-id "$(session_browser_id "$port")" --timeout-ms "$timeout_ms" "${operation_args[@]}" >/dev/null 2>&1; then
     return 1
   fi
 

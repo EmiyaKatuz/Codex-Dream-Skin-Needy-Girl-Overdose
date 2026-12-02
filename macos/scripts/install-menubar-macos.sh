@@ -17,19 +17,67 @@ PLUGIN_SRC="$PROJECT_ROOT/menubar/codex_dream_skin.10s.sh"
 [ -f "$PLUGIN_SRC" ] && [ ! -L "$PLUGIN_SRC" ] && [ -s "$PLUGIN_SRC" ] \
   || fail "Plugin source is missing, empty, or a symbolic link: $PLUGIN_SRC"
 
-MENU_SHELL_FILES=(
-  localization-macos.sh
-  pause-dream-skin-macos.sh
-  status-dream-skin-macos.sh
-  apply-from-menubar-macos.sh
-  switch-theme-macos.sh
-  load-image-theme-macos.sh
-  install-menubar-macos.sh
-)
-MENU_HELPER_FILES=(
-  check-image-dimensions.mjs
-  image-metadata.mjs
-  write-theme.mjs
+MENU_RUNTIME_FILES=(
+  VERSION
+  assets/cdp-browser-session.mjs
+  assets/css-predicate-cache.mjs
+  assets/decode-theme-image.mjs
+  assets/dream-reference.jpg
+  assets/dream-skin.css
+  assets/image-decoder-LICENSE.txt
+  assets/image-decoder.wasm
+  assets/internet-angel-extension.css
+  assets/internet-angel-extension.js
+  assets/motion-payload.mjs
+  assets/motion-settings.mjs
+  assets/renderer-inject.js
+  assets/retired-theme-catalog.json
+  assets/retired-theme-migration.mjs
+  assets/safe-css-policy.json
+  assets/safe-css-validator.mjs
+  assets/selectors.json
+  assets/theme-motion.css
+  assets/theme-motion.js
+  assets/theme-package-validator.mjs
+  assets/theme-preferences.mjs
+  assets/theme.json
+  menubar/codex_dream_skin.10s.sh
+  presets/preset-internet-angel-default/dream-reference.jpg
+  presets/preset-internet-angel-default/theme.json
+  scripts/apply-community-theme-macos.sh
+  scripts/apply-from-menubar-macos.sh
+  scripts/check-image-dimensions.mjs
+  scripts/check-update-macos.sh
+  scripts/common-macos.sh
+  scripts/customize-theme-macos.sh
+  scripts/doctor-macos.sh
+  scripts/extract-theme-zip-macos.sh
+  scripts/image-metadata.mjs
+  scripts/import-theme-zip-macos.sh
+  scripts/injector.mjs
+  scripts/install-dream-skin-macos.sh
+  scripts/install-menubar-macos.sh
+  scripts/load-image-theme-macos.sh
+  scripts/localization-macos.sh
+  scripts/migrate-retired-themes-macos.sh
+  scripts/motion-settings-macos.sh
+  scripts/pause-dream-skin-macos.sh
+  scripts/publish-theme-import.mjs
+  scripts/read-state-macos.pl
+  scripts/recover-theme-imports-macos.sh
+  scripts/restore-dream-skin-macos.sh
+  scripts/snapshot-active-theme-macos.sh
+  scripts/snapshot-theme-zip.mjs
+  scripts/stage-theme.mjs
+  scripts/start-dream-skin-macos.sh
+  scripts/status-dream-skin-macos.sh
+  scripts/switch-theme-macos.sh
+  scripts/theme-config.mjs
+  scripts/theme-content-fingerprint.mjs
+  scripts/theme-switch-lock-macos.sh
+  scripts/validate-safe-css-file.mjs
+  scripts/verify-dream-skin-macos.sh
+  scripts/write-theme.mjs
 )
 MENU_UPGRADE_STAGE=""
 MENU_UPGRADE_PREVIOUS=""
@@ -82,31 +130,31 @@ cleanup_menu_upgrade() {
   exit "$status"
 }
 
-preflight_menu_bundle() {
-  local name source
-  [ ! -L "$PROJECT_ROOT/scripts" ] && [ ! -L "$PROJECT_ROOT/menubar" ] \
-    || fail "Menu upgrade source directories must not be symbolic links."
-  /bin/bash -n "$PLUGIN_SRC" || fail "Menu plugin source has invalid shell syntax."
-  for name in "${MENU_SHELL_FILES[@]}"; do
-    source="$PROJECT_ROOT/scripts/$name"
-    [ -f "$source" ] && [ ! -L "$source" ] && [ -s "$source" ] \
-      || fail "Menu upgrade script is missing, empty, or a symbolic link: $name"
-    /bin/bash -n "$source" || fail "Menu upgrade script has invalid shell syntax: $name"
+check_menu_directories() {
+  local root="$1" relative
+  for relative in scripts assets menubar presets presets/preset-internet-angel-default; do
+    [ ! -L "$root/$relative" ] || fail "Menu bundle directory is a symbolic link: $relative"
   done
-  for name in "${MENU_HELPER_FILES[@]}"; do
-    source="$PROJECT_ROOT/scripts/$name"
+}
+
+preflight_menu_bundle() {
+  local relative source
+  check_menu_directories "$PROJECT_ROOT"
+  for relative in "${MENU_RUNTIME_FILES[@]}"; do
+    source="$PROJECT_ROOT/$relative"
     [ -f "$source" ] && [ ! -L "$source" ] && [ -s "$source" ] \
-      || fail "Menu upgrade helper is missing, empty, or a symbolic link: $name"
+      || fail "Menu runtime file is missing, empty, or a symbolic link: $relative"
+    case "$relative" in
+      *.sh) /bin/bash -n "$source" || fail "Invalid shell syntax: $relative" ;;
+    esac
   done
 }
 
 stage_menu_engine_upgrade() {
-  local name source target
+  local relative source target mode
   [ -d "$INSTALL_ROOT" ] && [ ! -L "$INSTALL_ROOT" ] \
     || fail "Installed engine root is missing or is a symbolic link: $INSTALL_ROOT"
-  for target in "$INSTALL_ROOT/scripts" "$INSTALL_ROOT/menubar"; do
-    [ ! -L "$target" ] || fail "Installed engine contains a symbolic-link bundle directory: $target"
-  done
+  check_menu_directories "$INSTALL_ROOT"
 
   /bin/mkdir -p "$(/usr/bin/dirname "$INSTALL_ROOT")"
   MENU_UPGRADE_STAGE="$(/usr/bin/mktemp -d "$INSTALL_ROOT.menubar-installing.XXXXXX")" \
@@ -118,31 +166,18 @@ stage_menu_engine_upgrade() {
     || fail "Menu upgrade transaction paths already exist."
   /usr/bin/rsync -a "$INSTALL_ROOT/" "$MENU_UPGRADE_STAGE/" \
     || fail "Could not stage the installed engine for the menu upgrade."
-  [ ! -L "$MENU_UPGRADE_STAGE/scripts" ] && [ ! -L "$MENU_UPGRADE_STAGE/menubar" ] \
-    || fail "Staged engine contains a symbolic-link bundle directory."
-  /bin/mkdir -p "$MENU_UPGRADE_STAGE/scripts" "$MENU_UPGRADE_STAGE/menubar"
+  check_menu_directories "$MENU_UPGRADE_STAGE"
+  /bin/mkdir -p "$MENU_UPGRADE_STAGE"/{scripts,assets,menubar,presets/preset-internet-angel-default}
 
-  target="$MENU_UPGRADE_STAGE/menubar/codex_dream_skin.10s.sh"
-  [ ! -L "$target" ] || fail "Staged menu plugin target is a symbolic link."
-  /bin/cp -f "$PLUGIN_SRC" "$target"
-  /bin/chmod 755 "$target"
-  /usr/bin/cmp -s "$PLUGIN_SRC" "$target" || fail "Staged menu plugin did not verify."
-
-  for name in "${MENU_SHELL_FILES[@]}"; do
-    source="$PROJECT_ROOT/scripts/$name"
-    target="$MENU_UPGRADE_STAGE/scripts/$name"
-    [ ! -L "$target" ] || fail "Staged menu script target is a symbolic link: $name"
+  for relative in "${MENU_RUNTIME_FILES[@]}"; do
+    source="$PROJECT_ROOT/$relative"
+    target="$MENU_UPGRADE_STAGE/$relative"
+    [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } \
+      || fail "Staged runtime target must be a regular file: $relative"
+    case "$relative" in *.sh) mode=755 ;; *) mode=644 ;; esac
     /bin/cp -f "$source" "$target"
-    /bin/chmod 755 "$target"
-    /usr/bin/cmp -s "$source" "$target" || fail "Staged menu script did not verify: $name"
-  done
-  for name in "${MENU_HELPER_FILES[@]}"; do
-    source="$PROJECT_ROOT/scripts/$name"
-    target="$MENU_UPGRADE_STAGE/scripts/$name"
-    [ ! -L "$target" ] || fail "Staged menu helper target is a symbolic link: $name"
-    /bin/cp -f "$source" "$target"
-    /bin/chmod 644 "$target"
-    /usr/bin/cmp -s "$source" "$target" || fail "Staged menu helper did not verify: $name"
+    /bin/chmod "$mode" "$target"
+    /usr/bin/cmp -s "$source" "$target" || fail "Staged runtime file did not verify: $relative"
   done
   MENU_UPGRADE_STATE="staged"
 }

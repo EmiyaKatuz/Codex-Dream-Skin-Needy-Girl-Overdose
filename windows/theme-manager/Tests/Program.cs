@@ -80,6 +80,20 @@ try
         Refuses(() => store.SetTransparency("active", 40), "redirected preferences write");
         File.Delete(store.PreferencesPath);
     }
+    if (OperatingSystem.IsWindows())
+    {
+        using (var pin = DreamSkin.Security.ManagedThemeDirectory.Pin(saved, false))
+            Refuses(() => Directory.Move(saved, saved + "-new"), "directory identity held during validation");
+        using (var other = DreamSkin.Security.ManagedThemeDirectory.Pin(active, false))
+            Refuses(() => DreamSkin.Security.ManagedThemeDirectory.MoveValidatedDirectory(saved, saved + "-new", other.Identity),
+                "publication checks the validated directory identity");
+        Refuses(() => store.Recycle(selection, staged =>
+        {
+            Check(!Directory.Exists(saved) && File.Exists(Path.Combine(staged, "theme.json")), "selection quarantined before recycling");
+            throw new IOException("recycle unavailable");
+        }), "recycle failure reported");
+        Check(ThemeStore.ReadTheme(saved).Id == selection.Id, "selection restored after recycle failure");
+    }
     Check(!Directory.EnumerateFiles(root, ".theme-preferences-*.tmp").Any(), "atomic write leaves no temporary files");
     Console.WriteLine($"{passed} checks passed.");
 }

@@ -59,7 +59,7 @@ DEBUG_READY="false"
 verified_cdp_endpoint "$PORT" && DEBUG_READY="true"
 
 if [ "$DEBUG_READY" = "true" ]; then
-  "$NODE" "$INJECTOR" --remove --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 8000 >/dev/null \
+  "$NODE" "$INJECTOR" --remove --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$(session_browser_id "$PORT")" --timeout-ms 8000 >/dev/null \
     || fail "The live skin could not be removed and verified; restore stopped safely."
 elif [ "$CODEX_RUNNING" = "true" ] && [ "$RESTART_CODEX" = "false" ]; then
   fail "ChatGPT is still running but its saved CDP endpoint cannot be verified. Pass --restart-codex for a full restore."

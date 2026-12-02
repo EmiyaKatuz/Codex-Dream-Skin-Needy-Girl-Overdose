@@ -34,6 +34,10 @@ assert.match(
   "A manual retry must resume an incomplete release from its immutable existing tag commit.",
 );
 
+assert.match(workflow, /guard:\s+name: Prepare release candidate\s+if: github\.ref == 'refs\/heads\/main'/);
+assert.match(workflow, /if \[\[ "\$EVENT_NAME" == "workflow_dispatch" && -z "\$tag_sha" \]\]; then\s+echo [^\n]+\s+exit 1/);
+assert.match(workflow, /git merge-base --is-ancestor "\$tag_commit" "\$event_sha"/);
+assert.match(workflow, /\[\[ "\$GITHUB_EVENT_NAME" == "push" && "\$GITHUB_REF" == "refs\/heads\/main" \]\] \|\| \{[^}]+exit 1/);
 assert.match(workflow, /cat "docs\/releases\/v\$\{VERSION\}\.md" > release-notes\.md/,
   "Version-specific changes and contributor credits must reach the public release notes.");
 

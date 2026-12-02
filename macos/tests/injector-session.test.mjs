@@ -46,33 +46,26 @@ class MockWebSocket {
 }
 
 const originalWebSocket = globalThis.WebSocket;
-const originalFetch = globalThis.fetch;
 globalThis.WebSocket = MockWebSocket;
 
 try {
-  const { connectBrowserDiscovery } = await import("../scripts/injector.mjs");
+  const { connectBrowserDiscovery } = await import("../assets/cdp-browser-session.mjs");
   const port = 9335;
-  globalThis.fetch = async (url) => {
-    assert.equal(String(url), `http://127.0.0.1:${port}/json/version`);
-    return {
-      ok: true,
-      async json() {
-        return {
-          webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/browser-test`,
-        };
-      },
-    };
-  };
+  let ownerChecked = false;
+  const verifyOwner = async () => { ownerChecked = true; };
 
   const targetChanges = [];
-  const connecting = connectBrowserDiscovery(port, (targetInfo) => targetChanges.push(targetInfo));
+  const connecting = connectBrowserDiscovery(port, "browser-test", (targetInfo) => targetChanges.push(targetInfo), verifyOwner);
   for (let attempt = 0; attempt < 5 && MockWebSocket.instances.length < 1; attempt += 1) {
     await Promise.resolve();
   }
   const browserSocket = MockWebSocket.instances.at(-1);
+  assert.equal(browserSocket.url, "ws://127.0.0.1:9335/devtools/browser/browser-test");
   browserSocket.onSend = (message) => {
+    assert.ok(ownerChecked, "Verify the connected socket owner before sending any CDP commands.");
     queueMicrotask(() => browserSocket.emit("message", {
-      data: JSON.stringify({ id: message.id, result: {} }),
+      data: JSON.stringify({ id: message.id, sessionId: message.sessionId, result:
+        message.method === "Target.attachToTarget" ? { sessionId: "session-1" } : {} }),
     }));
   };
   browserSocket.emit("open");
@@ -99,6 +92,15 @@ try {
   assert.deepEqual(targetChanges, [pageTarget, updatedPageTarget, null],
     "Page target lifecycle events must wake target discovery immediately.");
 
+  const page = await browserSession.attach({ id: "page-new" });
+  await page.send("Page.getFrameTree");
+  assert.deepEqual(browserSocket.sent.slice(-3).map(({ method, sessionId }) => [method, sessionId]), [
+    ["Runtime.enable", "session-1"], ["Page.enable", "session-1"], ["Page.getFrameTree", "session-1"],
+  ]);
+  assert.equal(MockWebSocket.instances.length, 1);
+  browserSocket.emit("close");
+  await assert.rejects(page.send("Page.getFrameTree"), /closed/);
+  assert.equal(MockWebSocket.instances.length, 1);
   browserSession.close();
   assert.equal(browserSession.listeners.size, 0,
     "Browser discovery cleanup must release target event listeners.");
@@ -106,7 +108,7 @@ try {
     "Browser discovery cleanup must close its WebSocket exactly once.");
 
   const socketCountBeforeRejection = MockWebSocket.instances.length;
-  const rejectedConnecting = connectBrowserDiscovery(port, () => {});
+  const rejectedConnecting = connectBrowserDiscovery(port, "browser-test", () => {}, verifyOwner);
   for (let attempt = 0;
     attempt < 5 && MockWebSocket.instances.length === socketCountBeforeRejection;
     attempt += 1) await Promise.resolve();
@@ -120,20 +122,25 @@ try {
     }));
   };
   rejectedSocket.emit("open");
-  await assert.rejects(rejectedConnecting, /Method not found/);
-  assert.equal(rejectedSocket.closeCalls, 1,
-    "Rejected target discovery must close its browser session before polling resumes.");
+  const pollingSession = await rejectedConnecting;
+  assert.equal(pollingSession.ws, rejectedSocket, "Polling retains the original verified browser socket.");
+  pollingSession.close();
 
-  const source = await fs.readFile(new URL("../scripts/injector.mjs", import.meta.url), "utf8");
-  assert.match(source, /const pollDelay = sessions\.size \? 800 : \(targets\.length \? 250 : 100\);\s*await waitForDiscovery\(pollDelay\)/,
-    "macOS must retain its existing adaptive polling fallback.");
-  assert.match(source, /for \(const record of sessions\.values\(\)\) record\.session\.close\(\);\s*browserDiscovery\?\.close\(\)/,
-    "Watcher shutdown must close renderer and browser discovery sessions.");
-  assert.match(source, /CDP target events unavailable; polling fallback active/,
-    "Rejected target discovery must preserve and report the polling fallback.");
+  const denied = connectBrowserDiscovery(port, "browser-test", () => {}, () => { throw new Error("Unknown owner"); });
+  const unverifiedSocket = MockWebSocket.instances.at(-1);
+  unverifiedSocket.emit("open");
+  await assert.rejects(denied, /Unknown owner/);
+  assert.equal(unverifiedSocket.sent.length, 0);
+  assert.equal(unverifiedSocket.closeCalls, 1);
+
+  for (const platform of ["macos", "linux"]) {
+    const source = await fs.readFile(new URL(`../../${platform}/scripts/injector.mjs`, import.meta.url), "utf8");
+    assert.match(source, /while \(!stopping && !browserDiscovery.closed\)/);
+    assert.match(source, /browserDiscovery\.listTargets\(isExpectedRendererUrl\)/);
+    assert.match(source, /browserDiscovery\.attach\(target\)/);
+  }
 } finally {
   globalThis.WebSocket = originalWebSocket;
-  globalThis.fetch = originalFetch;
 }
 
 console.log("PASS: macOS browser target discovery is event-driven, domain-safe, and cleanly released.");

@@ -57,14 +57,25 @@ export function buildMotionPayload({ basePayload, extensionPayload, motionTempla
   const controller = motionTemplate.replace(
     "__DREAM_SKIN_MOTION_CONFIG_JSON__", () => configuration,
   );
-  // Preserve synchronous initial application. Only a live, prior controller
-  // can request a bounded asynchronous wallpaper handoff on reinjection.
+  // Confirm that this renderer decodes the exact image before it replaces a working skin.
   // A newer injection or a pause invalidates a pending handoff before it can
   // bring the previous skin back after a user action.
   return `(async () => {
     const __dreamSkinMotionArt = ${JSON.stringify(artDataUrl) ?? "undefined"};
     const ticket = {};
     window.__CODEX_DREAM_SKIN_MOTION_INJECTION__ = ticket;
+    if (__dreamSkinMotionArt !== undefined) {
+      const image = new Image();
+      image.src = __dreamSkinMotionArt;
+      try {
+        await image.decode();
+      } catch {
+        throw Object.assign(new Error("Theme background could not be decoded by the renderer"), {
+          code: "DREAM_SKIN_IMAGE_DECODE_FAILED",
+        });
+      }
+      if (window.__CODEX_DREAM_SKIN_MOTION_INJECTION__ !== ticket) return false;
+    }
     const previous = window.__CODEX_DREAM_SKIN_MOTION_STATE__;
     if (previous?.prepareThemeTransition) {
       try { await previous.prepareThemeTransition(${configuration}, __dreamSkinMotionArt); }
@@ -73,9 +84,12 @@ export function buildMotionPayload({ basePayload, extensionPayload, motionTempla
       }
     }
     if (window.__CODEX_DREAM_SKIN_MOTION_INJECTION__ !== ticket) return false;
+    const previousRenderer = window.__CODEX_DREAM_SKIN_STATE__;
     /* dream-skin:renderer:start */
     ${basePayload};
     /* dream-skin:renderer:end */
+    const renderer = window.__CODEX_DREAM_SKIN_STATE__;
+    if (renderer && renderer !== previousRenderer) renderer.imageDecoded = __dreamSkinMotionArt !== undefined;
     ${extensionPayload};
     ${controller};
     return true;

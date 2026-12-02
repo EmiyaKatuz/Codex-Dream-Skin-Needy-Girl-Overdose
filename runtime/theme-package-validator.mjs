@@ -8,6 +8,9 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { decodeAndValidateSafeCss } from "./safe-css-validator.mjs";
 
+import { readImageMetadata } from "./image-metadata.mjs";
+import { verifyImageDecode } from "./decode-theme-image.mjs";
+
 const LIMITS = Object.freeze({
   manifest: 65_536,
   theme: 65_536,
@@ -544,6 +547,8 @@ async function main() {
   const result = names.includes("manifest.json")
     ? await validateOfficial(source, names, args.platform, args["client-version"])
     : await validateSimple(source, names);
+  const image = result.bytes.get(result.image);
+  await verifyImageDecode(image, readImageMetadata(image, path.extname(result.image)));
   for (const [name, bytes] of result.bytes) {
     await fs.writeFile(path.join(stage, name), bytes, { flag: "wx", mode: 0o600 });
     await fs.chmod(path.join(stage, name), 0o600);

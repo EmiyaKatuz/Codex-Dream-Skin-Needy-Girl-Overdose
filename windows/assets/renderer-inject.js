@@ -2687,5 +2687,5 @@
     applyProfile(document.documentElement);
     resizeHandler();
   });
-  return { installed: true, version: SKIN_VERSION, revision: PAYLOAD_REVISION, adaptive: true };
+  return { stylePresent: true, version: SKIN_VERSION, revision: PAYLOAD_REVISION, adaptive: true };
 })(__DREAM_CSS_JSON__, __DREAM_ART_JSON__, __DREAM_THEME_JSON__, __DREAM_SIDEBAR_SCROLL_QUIET_ENABLED_JSON__)

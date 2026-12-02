@@ -20,7 +20,8 @@ final class SavedThemeDeletionTests: XCTestCase {
       }
       let trash = root.appendingPathComponent("recycled")
       try SavedThemeDeletion.moveToTrash(id: "saved", stateRoot: root) { url in
-        XCTAssertEqual(url.lastPathComponent, "saved")
+        XCTAssertTrue(url.lastPathComponent.hasPrefix("saved-"))
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("themes/saved").path))
         XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent(".theme-switch.lock/owner").path))
         try fm.moveItem(at: url, to: trash)
       }

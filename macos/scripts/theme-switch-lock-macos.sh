@@ -6,6 +6,45 @@ THEME_SWITCH_LOCK=""
 THEME_SWITCH_LOCK_TOKEN=""
 THEME_SWITCH_LOCK_OWNED="false"
 
+# Keep the state directory as the shell's cwd throughout this transaction.
+# Walk the canonical user path without following links and verify that it
+# names the same open directory before using Darwin's volume/file-ID path.
+pin_existing_theme_state_root() {
+  local original="$STATE_ROOT"
+  cd -P -- "$original" || return 1
+  STATE_ROOT="$(/usr/bin/perl -MFcntl=O_RDONLY,O_DIRECTORY,O_NOFOLLOW -e '
+    my ($path) = @ARGV;
+    my @cwd = stat(".");
+    $path =~ s{^/(var|tmp)/}{/private/$1/};
+    chdir("/") or die;
+    for my $part (split m{/}, substr($path, 1)) {
+      die if $part eq "." || $part eq ".." || $part eq "";
+      sysopen(my $fd, $part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or die;
+      chdir($fd) or die;
+    }
+    my @expected = stat(".");
+    die unless @expected && $expected[0] == $cwd[0] && $expected[1] == $cwd[1];
+    print "/.vol/$cwd[0]/$cwd[1]";
+  ' "$original")" || return 1
+  [ "$STATE_ROOT" -ef . ] || return 1
+  STATE_PATH="$STATE_ROOT/state.json"
+  OPERATION_STATE_PATH="$STATE_ROOT/operation-state.plist"
+  OPERATION_ACK_PATH="$STATE_ROOT/operation-control-ack.json"
+  INJECTOR_ERROR_LOG="/dev/stderr"
+}
+
+remove_theme_switch_lock_directory() {
+  /usr/bin/perl -MFcntl=O_RDONLY,O_DIRECTORY,O_NOFOLLOW -e '
+    my ($path) = @ARGV;
+    sysopen(my $fd, $path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or die;
+    chdir($fd) or die;
+    for my $name ("owner", "token") { unlink($name) or die if -e $name || -l $name; }
+    my @held = stat($fd); my @entry = lstat($path);
+    die unless @entry && $entry[0] == $held[0] && $entry[1] == $held[1];
+    rmdir($path) or die;
+  ' "$1"
+}
+
 theme_switch_lock_age_seconds() {
   local lock="$1"
   local modified=""
@@ -20,12 +59,16 @@ theme_switch_lock_age_seconds() {
 write_theme_switch_lock_identity() {
   local lock="$1"
   local token="$2"
-  (
-    set -C
-    /usr/bin/printf '%s\n' "$$" > "$lock/owner"
-    /usr/bin/printf '%s\n' "$token" > "$lock/token"
-  ) || return 1
-  /bin/chmod 600 "$lock/owner" "$lock/token"
+  /usr/bin/perl -MFcntl=O_RDONLY,O_DIRECTORY,O_NOFOLLOW,O_WRONLY,O_CREAT,O_EXCL -e '
+    my ($path, $owner, $token) = @ARGV;
+    sysopen(my $dir, $path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or die;
+    chdir($dir) or die;
+    for my $entry (["owner", $owner], ["token", $token]) {
+      sysopen(my $file, $entry->[0], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or die;
+      print {$file} "$entry->[1]\n" or die;
+      close($file) or die;
+    }
+  ' "$lock" "$$" "$token"
 }
 
 acquire_theme_switch_lock() {
@@ -38,7 +81,7 @@ acquire_theme_switch_lock() {
   THEME_SWITCH_LOCK="$STATE_ROOT/.theme-switch.lock"
   THEME_SWITCH_LOCK_TOKEN="$token"
 
-  if ! /bin/mkdir "$THEME_SWITCH_LOCK" 2>/dev/null; then
+  if ! (umask 077; /bin/mkdir "$THEME_SWITCH_LOCK") 2>/dev/null; then
     [ -d "$THEME_SWITCH_LOCK" ] && [ ! -L "$THEME_SWITCH_LOCK" ] \
       || fail "Theme switch lock is not a regular private directory."
     if [ -f "$THEME_SWITCH_LOCK/owner" ] && [ ! -L "$THEME_SWITCH_LOCK/owner" ]; then
@@ -55,16 +98,15 @@ acquire_theme_switch_lock() {
     fi
     reap="$STATE_ROOT/.theme-switch.reap.$$"
     [ ! -e "$reap" ] && [ ! -L "$reap" ] || fail "Could not reserve stale-lock cleanup path."
-    /bin/mv "$THEME_SWITCH_LOCK" "$reap" || fail "Could not retire a stale theme switch lock."
-    if ! /bin/mkdir "$THEME_SWITCH_LOCK" 2>/dev/null; then
-      /bin/rm -rf "$reap"
+    /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die' "$THEME_SWITCH_LOCK" "$reap" || fail "Could not retire a stale theme switch lock."
+    if ! (umask 077; /bin/mkdir "$THEME_SWITCH_LOCK") 2>/dev/null; then
+      remove_theme_switch_lock_directory "$reap"
       fail "Another theme switch started concurrently."
     fi
-    /bin/rm -rf "$reap"
+    remove_theme_switch_lock_directory "$reap"
   fi
 
   THEME_SWITCH_LOCK_OWNED="true"
-  /bin/chmod 700 "$THEME_SWITCH_LOCK"
   if ! write_theme_switch_lock_identity "$THEME_SWITCH_LOCK" "$token"; then
     release_theme_switch_lock
     fail "Could not publish the theme switch lock identity."
@@ -98,7 +140,7 @@ release_theme_switch_lock() {
     && [ -f "$THEME_SWITCH_LOCK/token" ] && [ ! -L "$THEME_SWITCH_LOCK/token" ] \
     && [ "$(/bin/cat "$THEME_SWITCH_LOCK/owner" 2>/dev/null || true)" = "$$" ] \
     && [ "$(/bin/cat "$THEME_SWITCH_LOCK/token" 2>/dev/null || true)" = "$THEME_SWITCH_LOCK_TOKEN" ]; then
-    /bin/rm -rf "$THEME_SWITCH_LOCK"
+    remove_theme_switch_lock_directory "$THEME_SWITCH_LOCK"
   fi
   THEME_SWITCH_LOCK_OWNED="false"
 }

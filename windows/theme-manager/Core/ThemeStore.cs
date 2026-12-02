@@ -125,6 +125,12 @@ public sealed class ThemeStore(string root)
         }
         var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(preferences);
         if (bytes.Length > 262144) throw new StoreException("invalidData");
+        if (OperatingSystem.IsWindows())
+        {
+            SafeFiles.CheckPath(PreferencesPath);
+            DreamSkin.Security.ManagedThemeDirectory.WriteAtomic(PreferencesPath, bytes);
+            return;
+        }
         SafeFiles.CheckPath(Root);
         Directory.CreateDirectory(Root);
         var temporary = Path.Combine(Root, ".theme-preferences-" + Guid.NewGuid().ToString("N") + ".tmp");
@@ -156,6 +162,23 @@ public sealed class ThemeStore(string root)
         if (current.Id != selected.Id) throw new StoreException("themeChanged");
         var active = Active();
         if (active != null && SameThemeId(active.Id, current.Id)) throw new StoreException("activeTheme");
+    }
+
+    public void Recycle(SavedTheme selected, Action<string> recycle)
+    {
+        using var library = DreamSkin.Security.ManagedThemeDirectory.Pin(SavedRoot, false);
+        ValidateDeletion(selected);
+        // Restore in Explorer returns the entry directly to the saved theme library.
+        string name = Path.GetFileName(selected.Directory);
+        string quarantine = Path.Combine(SavedRoot, name[..Math.Min(name.Length, 47)] + "-" + Guid.NewGuid().ToString("N"));
+        DreamSkin.Security.ManagedThemeDirectory.Move(selected.Directory, quarantine, () => ValidateDeletion(selected));
+        try { recycle(quarantine); }
+        catch
+        {
+            if (Directory.Exists(quarantine))
+                DreamSkin.Security.ManagedThemeDirectory.Move(quarantine, selected.Directory);
+            throw;
+        }
     }
 
     public static bool SameThemeId(string first, string second)

@@ -3,6 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { buildMotionPayload } from "../assets/motion-payload.mjs";
+import { verifyImageDecode } from "../assets/decode-theme-image.mjs";
 import { verifySession } from "../scripts/injector.mjs";
 import { createCssPredicateCache } from "../../tools/css-predicate-cache.mjs";
 
@@ -129,11 +131,12 @@ assert.doesNotMatch(acrylicCss, /\.dream-sidebar-scroll-quiet\s+\*/,
   "The scroll quiet gate must not add a universal descendant selector.");
 assert.doesNotMatch(css, /main\.main-surface|header\.app-header-tint/,
   "No Windows CSS rule may remain locked to the removed pre-26.727 shell classes.");
+const fixtureArt = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
 const buildPayloadFrom = (rendererTemplate, config = {}, sidebarQuietEnabled = true) => rendererTemplate
   .replace("__DREAM_CSS_PREDICATES_JSON__", "[]")
   .replace("__DREAM_CSS_PREDICATE_RUNTIME__", () => createCssPredicateCache.toString())
   .replace("__DREAM_CSS_JSON__", JSON.stringify(".fixture { color: blue; }"))
-  .replace("__DREAM_ART_JSON__", JSON.stringify("data:image/png;base64,AA=="))
+  .replace("__DREAM_ART_JSON__", JSON.stringify(fixtureArt))
   .replace("__DREAM_THEME_JSON__", JSON.stringify(config))
   .replace("__DREAM_SKIN_VERSION_JSON__", JSON.stringify(expectedSkinVersion))
   .replace("__DREAM_SKIN_PAYLOAD_REVISION_JSON__", JSON.stringify("test-revision"))
@@ -1457,7 +1460,7 @@ function createFixture({
 
 const main = createFixture({ shellPresent: true });
 const mainResult = vm.runInNewContext(payload, main.context);
-assert.equal(mainResult.installed, true);
+assert.equal(mainResult.stylePresent, true);
 assert.equal(main.rootClasses.has("codex-dream-skin"), true);
 assert.equal(main.rootStyles.get("--dream-art"), 'url("blob:fixture-1")');
 assert.equal(main.nodes.has("codex-dream-skin-style"), true);
@@ -1503,7 +1506,18 @@ Object.assign(bridgeDocument.documentElement, {
 scopeBridge.context.innerWidth = 1280;
 scopeBridge.context.innerHeight = 800;
 installComputedStyleBridge(scopeBridge);
-vm.runInNewContext(payload, scopeBridge.context);
+scopeBridge.context.Image = class {
+  async decode() {
+    assert.equal(this.src, fixtureArt);
+    const bytes = Buffer.from(this.src.split(",")[1], "base64");
+    await verifyImageDecode(bytes, { width: 1, height: 1 });
+  }
+};
+const composedPayload = buildMotionPayload({
+  basePayload: payload, artDataUrl: fixtureArt, config: {},
+  motionTemplate: "", extensionPayload: "",
+});
+await vm.runInNewContext(composedPayload, scopeBridge.context);
 const rendererScope = scopeBridge.context.window.__CODEX_DREAM_SKIN_STATE__.scope;
 const normalizedRendererScope = {
   ...rendererScope,
@@ -2404,7 +2418,7 @@ assert.equal(selectiveTextScan.getTextCandidateStyleReads(), 0,
 
 const guardedRefresh = createFixture({ shellPresent: true, throwOnTextScan: true });
 const guardedResult = vm.runInNewContext(payload, guardedRefresh.context);
-assert.equal(guardedResult.installed, true,
+assert.equal(guardedResult.stylePresent, true,
   "A transient native DOM failure must not escape the renderer injection boundary.");
 assert.equal(guardedRefresh.context.window.__CODEX_DREAM_SKIN_STATE__.ensure(), false,
   "A guarded refresh must report failure without throwing into Codex's renderer event loop.");
@@ -2443,7 +2457,7 @@ assert.equal(reinjected.sidebarScrollClasses.has("dream-sidebar-scroll-quiet"), 
 
 const auxiliary = createFixture({ shellPresent: false, staleSkin: true });
 const auxiliaryResult = vm.runInNewContext(payload, auxiliary.context);
-assert.equal(auxiliaryResult.installed, true);
+assert.equal(auxiliaryResult.stylePresent, true);
 assert.equal(auxiliary.rootClasses.has("codex-dream-skin"), false);
 assert.equal(auxiliary.rootStyles.has("--dream-art"), false);
 assert.equal(auxiliary.nodes.has("codex-dream-skin-style"), false);
@@ -2465,7 +2479,7 @@ const collapsedSidebar = createFixture({
   staleSkin: true,
 });
 const collapsedResult = vm.runInNewContext(payload, collapsedSidebar.context);
-assert.equal(collapsedResult.installed, true);
+assert.equal(collapsedResult.stylePresent, true);
 assert.equal(collapsedSidebar.rootClasses.has("codex-dream-skin"), true);
 assert.equal(collapsedSidebar.rootStyles.has("--dream-art"), true);
 assert.equal(collapsedSidebar.nodes.has("codex-dream-skin-style"), true);

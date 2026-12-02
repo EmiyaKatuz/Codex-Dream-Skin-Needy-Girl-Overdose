@@ -15,7 +15,11 @@ runtime/*
 !runtime/motion-settings.mjs
 !runtime/motion-payload.mjs
 !runtime/
+!runtime/cdp-browser-session.mjs
 !runtime/dream-skin.css
+!runtime/decode-theme-image.mjs
+!runtime/image-decoder.wasm
+!runtime/image-decoder-LICENSE.txt
 !runtime/image-metadata.mjs
 !runtime/internet-angel-extension.css
 !runtime/internet-angel-extension.js

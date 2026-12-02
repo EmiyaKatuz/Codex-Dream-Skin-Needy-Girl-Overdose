@@ -301,9 +301,9 @@ test("helper-only renderer changes invalidate the real macOS payload revision", 
     for (const name of ["injector.mjs", "image-metadata.mjs"]) {
       await fs.copyFile(path.join(macosRoot, "scripts", name), path.join(fixtureRoot, "scripts", name));
     }
-    for (const name of ["selectors.json", "dream-skin.css", "renderer-inject.js",
+    for (const name of ["selectors.json", "dream-skin.css", "renderer-inject.js", "cdp-browser-session.mjs",
       "internet-angel-extension.css", "internet-angel-extension.js",
-      "theme-package-validator.mjs", "safe-css-validator.mjs", "theme-preferences.mjs",
+      "decode-theme-image.mjs", "image-decoder.wasm", "theme-package-validator.mjs", "safe-css-validator.mjs", "theme-preferences.mjs",
       "motion-settings.mjs", "motion-payload.mjs", "theme-motion.js", "theme-motion.css"]) {
       await fs.copyFile(path.join(macosRoot, "assets", name), path.join(fixtureRoot, "assets", name));
     }

@@ -9,7 +9,7 @@ ENGINE="$TMP/engine"
 SCRIPTS="$ENGINE/scripts"
 /bin/mkdir -p "$SCRIPTS"
 /bin/cp "$ROOT/scripts/apply-community-theme-macos.sh" "$SCRIPTS/"
-/bin/cp "$ROOT/scripts/theme-switch-lock-macos.sh" "$SCRIPTS/"
+/bin/cp "$ROOT/scripts/theme-switch-lock-macos.sh" "$ROOT/scripts/read-state-macos.pl" "$SCRIPTS/"
 
 /usr/bin/printf '%s\n' \
   '#!/bin/bash' \
