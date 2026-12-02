@@ -29,6 +29,7 @@ macos/scripts/validate-safe-css-file.mjs text eol=lf
 windows/scripts/validate-safe-css-file.mjs text eol=lf
 
 # Keep artwork out of text normalization and text diffs.
+*.wasm binary
 *.png binary
 *.jpg binary
 *.jpeg binary
@@ -36,3 +37,6 @@ windows/scripts/validate-safe-css-file.mjs text eol=lf
 *.webp binary
 *.ico binary
 *.icns binary
+
+# Preserve the image decoder bytecode on every checkout.
+*.wasm binary
