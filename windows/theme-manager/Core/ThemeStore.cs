@@ -176,7 +176,7 @@ public sealed class ThemeStore(string root)
         catch
         {
             if (Directory.Exists(quarantine))
-                DreamSkin.Security.ManagedThemeDirectory.Move(quarantine, selected.Directory, null);
+                DreamSkin.Security.ManagedThemeDirectory.Move(quarantine, selected.Directory);
             throw;
         }
     }
