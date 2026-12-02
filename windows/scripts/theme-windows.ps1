@@ -510,7 +510,7 @@ function Update-DreamSkinLegacyManagedActiveThemeSchema {
   Assert-DreamSkinNoReparseComponents -Path $imagePath
   Assert-DreamSkinImageFile -Path $imagePath
   $theme | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 1
-  Write-DreamSkinUtf8FileAtomically -Path $themePath `
+  Write-DreamSkinUtf8FileDurably -Path $themePath `
     -Content (($theme | ConvertTo-Json -Depth 8) + "`r`n")
   return $true
 }
@@ -585,7 +585,7 @@ function Update-DreamSkinLegacyManagedSavedThemeSchema {
     Assert-DreamSkinSafeCssFile -Path $cssPath
   }
   $theme | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 1
-  Write-DreamSkinUtf8FileAtomically -Path $themePath `
+  Write-DreamSkinUtf8FileDurably -Path $themePath `
     -Content (($theme | ConvertTo-Json -Depth 8) + "`r`n")
   return $true
 }
@@ -736,10 +736,10 @@ function Initialize-DreamSkinThemeStore {
         }
       }
     }
-    Invoke-DreamSkinRetiredThemeMigration -SkillRoot $SkillRoot -StateRoot $StateRoot
-    $null = Read-DreamSkinTheme -ThemeDirectory $paths.Active
-    return $paths
   } finally { foreach ($lease in $leases) { $lease.Dispose() } }
+  Invoke-DreamSkinRetiredThemeMigration -SkillRoot $SkillRoot -StateRoot $StateRoot
+  $null = Read-DreamSkinTheme -ThemeDirectory $paths.Active
+  return $paths
 }
 
 function New-DreamSkinThemeImageName {
@@ -1495,57 +1495,11 @@ function Write-DreamSkinUtf8FileDurably {
     [Parameter(Mandatory = $true)][string]$Path,
     [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content
   )
-  $fullPath = [System.IO.Path]::GetFullPath($Path)
-  $directory = [System.IO.Path]::GetDirectoryName($fullPath)
-  if (-not [System.IO.Directory]::Exists($directory)) {
-    throw 'Durable journal parent directory does not exist.'
-  }
-  $fileName = [System.IO.Path]::GetFileName($fullPath)
-  $operationId = "$PID.$([guid]::NewGuid().ToString('N'))"
-  $temporary = Join-Path $directory ".$fileName.$operationId.tmp"
-  $replacementBackup = Join-Path $directory ".$fileName.$operationId.replace-backup"
-  $encoding = [System.Text.UTF8Encoding]::new($false, $true)
-  $bytes = $encoding.GetBytes($Content)
+  $parent = Get-DreamSkinDirectoryLease -Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path)))
   try {
-    $stream = [System.IO.FileStream]::new(
-      $temporary,
-      [System.IO.FileMode]::CreateNew,
-      [System.IO.FileAccess]::Write,
-      [System.IO.FileShare]::None,
-      4096,
-      [System.IO.FileOptions]::WriteThrough
-    )
-    try {
-      $stream.Write($bytes, 0, $bytes.Length)
-      $stream.Flush($true)
-    } finally {
-      $stream.Dispose()
-    }
-    if ([System.IO.File]::Exists($fullPath)) {
-      [System.IO.File]::Replace($temporary, $fullPath, $replacementBackup, $true)
-    } else {
-      [System.IO.File]::Move($temporary, $fullPath)
-    }
-    # Flush the installed file as well as the staging file. This keeps the
-    # journal contents durable across a process fail-fast or system restart.
-    $installed = [System.IO.FileStream]::new(
-      $fullPath,
-      [System.IO.FileMode]::Open,
-      [System.IO.FileAccess]::ReadWrite,
-      [System.IO.FileShare]::Read,
-      4096,
-      [System.IO.FileOptions]::WriteThrough
-    )
-    try { $installed.Flush($true) } finally { $installed.Dispose() }
-  } finally {
-    foreach ($artifact in @($temporary, $replacementBackup)) {
-      try {
-        if ([System.IO.File]::Exists($artifact)) { [System.IO.File]::Delete($artifact) }
-      } catch {
-        try { Write-Warning "Could not remove durable journal artifact '$artifact': $($_.Exception.Message)" } catch {}
-      }
-    }
-  }
+    $bytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($Content)
+    [DreamSkin.Security.ManagedThemeDirectory]::WriteAtomic($Path, $bytes)
+  } finally { $parent.Dispose() }
 }
 
 function Write-DreamSkinThemeReplacementJournal {
@@ -1721,16 +1675,7 @@ function Write-DreamSkinThemeReplacementCommitMarker {
     -Content ($script:DreamSkinThemeReplacementCommitText + "`n")
   Assert-DreamSkinThemeReplacementCommitMarker -Path $Transaction.CommitTemporary `
     -Label 'Temporary theme replacement commit marker'
-  [System.IO.File]::Move($Transaction.CommitTemporary, $Transaction.CommitMarker)
-  $markerStream = [System.IO.FileStream]::new(
-    $Transaction.CommitMarker,
-    [System.IO.FileMode]::Open,
-    [System.IO.FileAccess]::ReadWrite,
-    [System.IO.FileShare]::Read,
-    4096,
-    [System.IO.FileOptions]::WriteThrough
-  )
-  try { $markerStream.Flush($true) } finally { $markerStream.Dispose() }
+  [DreamSkin.Security.ManagedThemeDirectory]::MoveFile($Transaction.CommitTemporary, $Transaction.CommitMarker)
   Assert-DreamSkinThemeReplacementCommitMarker -Path $Transaction.CommitMarker `
     -Label 'Theme replacement commit marker'
 }
@@ -1743,7 +1688,7 @@ function Remove-DreamSkinThemeReplacementCommitArtifactsVerified {
     )) {
     if (-not (Test-Path -LiteralPath $record.Path -ErrorAction Stop)) { continue }
     Assert-DreamSkinThemeReplacementCommitMarker -Path $record.Path -Label $record.Label
-    [System.IO.File]::Delete([System.IO.Path]::GetFullPath($record.Path))
+    [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($record.Path)
     if (Test-Path -LiteralPath $record.Path -ErrorAction Stop) {
       throw "$($record.Label) cleanup was not verified."
     }
@@ -1753,7 +1698,7 @@ function Remove-DreamSkinThemeReplacementCommitArtifactsVerified {
 function Remove-DreamSkinThemeReplacementJournalVerified {
   param([Parameter(Mandatory = $true)][string]$Path)
   Assert-DreamSkinNoReparseComponents -Path $Path
-  [System.IO.File]::Delete([System.IO.Path]::GetFullPath($Path))
+  [DreamSkin.Security.ManagedThemeDirectory]::RemoveFile($Path)
   if (Test-Path -LiteralPath $Path -ErrorAction Stop) {
     throw 'Theme replacement journal cleanup was not verified.'
   }

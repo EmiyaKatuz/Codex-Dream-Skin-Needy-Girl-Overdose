@@ -5,6 +5,7 @@
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd -P)/common-macos.sh"
 . "$SCRIPT_DIR/theme-switch-lock-macos.sh"
+START_ERROR_LOG=""
 
 THEME_ID=""
 SNAPSHOT_DIR=""
@@ -51,7 +52,7 @@ fi
 [ -z "$SNAPSHOT_DIR" ] || [ "$APPLY_NOW" = "true" ] \
   || fail "A rollback snapshot must be visibly reapplied and verified."
 
-ensure_state_root
+MANAGED_STATE_PATH="$STATE_ROOT"
 THEMES_ROOT="$STATE_ROOT/themes"
 if [ -n "$THEME_ID" ]; then
   SRC="$THEMES_ROOT/$THEME_ID"
@@ -66,6 +67,7 @@ else
   [ -d "$SRC" ] && [ ! -L "$SRC" ] || fail "Rollback snapshot is missing or invalid."
 fi
 
+pin_existing_theme_state_root || { printf '%s\n' 'Could not pin the theme state directory.' >&2; exit 1; }
 if [ -n "$LOCK_TOKEN" ]; then
   assert_inherited_theme_switch_lock "$LOCK_TOKEN" "$PPID"
 else
@@ -77,17 +79,6 @@ if [ "$APPLY_NOW" = "true" ]; then
     || fail "Could not publish the theme switch operation state."
 fi
 ensure_node_runtime
-themes_root_real="$(cd "$THEMES_ROOT" && pwd -P)"
-src_real="$(cd "$SRC" && pwd -P)"
-if [ -n "$THEME_ID" ]; then
-  case "$src_real/" in "$themes_root_real/"*) ;; *) fail "Theme directory escapes the saved theme library." ;; esac
-else
-  state_root_real="$(cd "$STATE_ROOT" && pwd -P)"
-  case "$src_real" in
-    "$state_root_real"/.community-apply-*/active-before|"$state_root_real"/recovery/community-*/active-before) ;;
-    *) fail "Rollback snapshot escapes the reserved community-apply namespace." ;;
-  esac
-fi
 
 PORT=9341
 if [ -f "$STATE_PATH" ]; then
@@ -106,7 +97,7 @@ progress() {
 progress "$(dreamskin_text validating_theme_content)"
 
 progress "$(dreamskin_text publishing_validated_theme)"
-STAGE_RESULT="$("$NODE" "$SCRIPT_DIR/stage-theme.mjs" --publish "$STATE_ROOT" "$SRC" "$EXPECTED_CONTENT_FINGERPRINT")" \
+STAGE_RESULT="$("$NODE" "$SCRIPT_DIR/stage-theme.mjs" --publish "$MANAGED_STATE_PATH" "$SRC" "$EXPECTED_CONTENT_FINGERPRINT" "$STATE_ROOT")" \
   || fail "Theme pack failed publication: $THEME_ID"
 THEME_NAME="$("$NODE" -e 'process.stdout.write(String(JSON.parse(process.argv[1]).name || ""))' "$STAGE_RESULT")"
 [ -n "$THEME_NAME" ] || THEME_NAME="$THEME_ID"

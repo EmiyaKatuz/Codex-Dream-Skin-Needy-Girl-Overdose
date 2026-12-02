@@ -23,7 +23,7 @@ Transparency ranges from 0% (opaque) to 100% (transparent) and affects theme bac
 
 ## Delete and restore
 
-Switch to another theme before deleting a saved theme. After confirmation, its directory moves to Trash or Recycle Bin. Restore the directory and reopen the menu or manager to use it again. Source ZIPs, recovery backups, and transparency preferences are retained.
+Switch to another theme before deleting a saved theme. After confirmation, its directory moves to Trash or Recycle Bin. Its folder name includes a unique suffix so restoring it preserves other saved themes. Restore the directory and reopen the menu or manager to use it again. Source ZIPs, recovery backups, and transparency preferences are retained.
 
 ## Theme ZIP format
 

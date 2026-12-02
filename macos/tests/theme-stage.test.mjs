@@ -10,10 +10,11 @@ const stageScript = path.join(macosRoot, "scripts", "stage-theme.mjs");
 const fixtureAsset = path.join(macosRoot, "assets", "dream-reference.jpg");
 const tempRoot = await fs.mkdtemp(path.join("/tmp", "codex-dream-skin-stage-"));
 
-function runStage(source, stage) {
+function runStage(...args) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [stageScript, source, stage], {
+    const child = spawn(process.execPath, [stageScript, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: tempRoot },
     });
     let stdout = "";
     let stderr = "";
@@ -92,6 +93,35 @@ try {
   const symlinkStage = path.join(tempRoot, "symlink-stage");
   await fs.mkdir(symlinkStage);
   await assert.rejects(runStage(symlink, symlinkStage), /symbolic link/);
+
+  const state = path.join(tempRoot, "Library/Application Support/CodexDreamSkinStudio");
+  const saved = path.join(state, "themes/demo");
+  await fs.mkdir(saved, { recursive: true });
+  await fs.copyFile(path.join(macosRoot, "assets/theme.json"), path.join(saved, "theme.json"));
+  await fs.copyFile(fixtureAsset, path.join(saved, "dream-reference.jpg"));
+  const active = path.join(state, "theme");
+  const unrelated = path.join(tempRoot, "unrelated");
+  await fs.mkdir(unrelated);
+  await fs.writeFile(path.join(unrelated, "keep"), "original");
+  await fs.symlink(unrelated, active);
+  await assert.rejects(runStage("--publish", state, saved));
+  assert.deepEqual(await fs.readdir(unrelated), ["keep"]);
+  await fs.unlink(active);
+  await runStage("--publish", state, saved);
+  const original = await fs.readFile(path.join(active, "dream-reference.jpg"));
+  const transaction = path.join(state, ".community-apply-test");
+  await fs.mkdir(transaction);
+  const rollback = path.join(transaction, "active-before");
+  await runStage("--snapshot", state, rollback);
+  assert.deepEqual(await fs.readFile(path.join(rollback, "dream-reference.jpg")), original);
+  await assert.rejects(runStage("--snapshot", state, rollback));
+  await assert.rejects(runStage("--snapshot", state, unrelated));
+  assert.deepEqual(await fs.readFile(path.join(rollback, "dream-reference.jpg")), original);
+  await fs.unlink(path.join(active, "theme.json"));
+  await fs.mkdir(path.join(active, "theme.json"));
+  await fs.writeFile(path.join(active, "dream-reference.jpg"), "previous image");
+  await assert.rejects(runStage("--publish", state, saved));
+  assert.equal(await fs.readFile(path.join(active, "dream-reference.jpg"), "utf8"), "previous image");
 
   console.log("PASS: theme staging snapshots a matched pair and binds it to a stable content fingerprint.");
 } finally {

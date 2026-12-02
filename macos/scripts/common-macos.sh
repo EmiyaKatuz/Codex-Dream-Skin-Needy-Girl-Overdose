@@ -96,7 +96,6 @@ write_operation_state() {
   local current_updated_at=""
   local current_age=0
   local current_ttl=0
-  local temporary=""
   local updated_at=""
   local lock_path=""
   local lock_mtime=""
@@ -125,7 +124,7 @@ write_operation_state() {
     now="$(/bin/date +%s)"
     case "$lock_mtime" in
       ''|*[!0-9]*) ;;
-      *) [ $((now - lock_mtime)) -le 5 ] || /bin/rm -rf "$lock_path" ;;
+      *) [ $((now - lock_mtime)) -le 5 ] || /bin/rmdir "$lock_path" ;;
     esac
     /bin/sleep 0.02
   done
@@ -153,22 +152,22 @@ write_operation_state() {
       ;;
   esac
   if [ "$result" -eq 0 ]; then
-    temporary="$OPERATION_STATE_PATH.$$.tmp"
     updated_at="$(/bin/date +%s)"
-    /bin/rm -f "$temporary"
-    if ! /usr/bin/plutil -create xml1 "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert status -string "$status" "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert message -string "$message" "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert operationToken -string "$operation_token" "$temporary" >/dev/null 2>&1 \
-      || ! /usr/bin/plutil -insert updatedAt -integer "$updated_at" "$temporary" >/dev/null 2>&1; then
-      /bin/rm -f "$temporary"
-      result=1
-    else
-      /bin/chmod 600 "$temporary"
-      /bin/mv -f "$temporary" "$OPERATION_STATE_PATH" || result=1
-    fi
+    /usr/bin/perl -MFile::Temp=tempfile -MFcntl=O_RDONLY,O_DIRECTORY,O_NOFOLLOW -e '
+      my ($root, $status, $message, $token, $time) = @ARGV;
+      sysopen(my $directory, $root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or die;
+      chdir($directory) or die;
+      my ($file, $temporary) = tempfile(".operation-state-XXXXXXXX", DIR => ".", UNLINK => 1);
+      for ($status, $message, $token) { s/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g; }
+      print {$file} qq{<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>},
+        "<key>status</key><string>$status</string><key>message</key><string>$message</string>",
+        "<key>operationToken</key><string>$token</string><key>updatedAt</key><integer>$time</integer>",
+        "</dict></plist>\n" or die;
+      close($file) or die;
+      rename($temporary, "operation-state.plist") or die;
+    ' "$STATE_ROOT" "$status" "$message" "$operation_token" "$updated_at" || result=1
   fi
-  /bin/rm -rf "$lock_path"
+  /bin/rmdir "$lock_path"
   return "$result"
 }
 

@@ -17,12 +17,14 @@ private final class ThemeDirectory {
 
   static func openRoot(_ url: URL) throws -> ThemeDirectory {
     var directory = try ThemeDirectory("/")
-    var parts = url.standardizedFileURL.pathComponents.dropFirst()
+    guard url.isFileURL, url.pathComponents.first == "/" else { throw SavedThemeDeletionError.invalidTheme }
+    var parts = url.pathComponents.dropFirst()
     // macOS exposes its system temporary folders through these two aliases.
     if parts.first == "var" || parts.first == "tmp" {
       directory = try ThemeDirectory("private", parent: directory.fd)
     }
     while let part = parts.popFirst() {
+      guard part != ".", part != ".." else { throw SavedThemeDeletionError.invalidTheme }
       directory = try ThemeDirectory(part, parent: directory.fd)
     }
     return directory
@@ -129,17 +131,16 @@ public enum SavedThemeDeletion {
 
     // Isolate the exact selection before the path-based system Trash call.
     // A collision during rollback preserves both directories for recovery.
-    let stagingName = ".theme-trash-" + UUID().uuidString
-    let quarantine = try library.makeChild(stagingName)
-    defer { library.removeEmpty(stagingName, directory: quarantine) }
-    guard renameatx_np(library.fd, id, quarantine.fd, id, UInt32(RENAME_EXCL)) == 0 else {
+    // Use a valid library name so Finder's Put Back restores a usable theme.
+    let stagingName = String(id.prefix(47)) + "-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    guard renameatx_np(library.fd, id, library.fd, stagingName, UInt32(RENAME_EXCL)) == 0 else {
       throw SavedThemeDeletionError.invalidTheme
     }
     do {
-      guard quarantine.contains(id, directory: candidate) else { throw SavedThemeDeletionError.invalidTheme }
-      try recycle(quarantine.url().appendingPathComponent(id, isDirectory: true))
+      guard library.contains(stagingName, directory: candidate) else { throw SavedThemeDeletionError.invalidTheme }
+      try recycle(library.url().appendingPathComponent(stagingName, isDirectory: true))
     } catch {
-      _ = renameatx_np(quarantine.fd, id, library.fd, id, UInt32(RENAME_EXCL))
+      _ = renameatx_np(library.fd, stagingName, library.fd, id, UInt32(RENAME_EXCL))
       throw error
     }
   }

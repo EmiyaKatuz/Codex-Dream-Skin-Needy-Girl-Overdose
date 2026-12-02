@@ -190,7 +190,7 @@ async function commitSnapshot(active, stage, stagedFiles, pack) {
   }
 }
 
-async function manageSnapshot(mode, stateRoot, source, expected) {
+async function manageSnapshot(mode, stateRoot, source, expected, pinnedState) {
   const relative = path.relative(stateRoot, source);
   if (!/^(?:themes\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}|(?:\.community-apply-[^/]+|recovery\/community-[^/]+)\/active-before)$/.test(relative)) {
     throw new Error("Invalid theme source directory");
@@ -213,6 +213,7 @@ async function manageSnapshot(mode, stateRoot, source, expected) {
     for (const name of ["Library", "Application Support", "CodexDreamSkinStudio"]) {
       root = await pinDirectory(path.join(root, name), handles);
     }
+    if (pinnedState && root !== pinnedState) throw new Error("Theme state directory changed");
     const snapshotMode = mode === "--snapshot";
     let sourceRoot = root;
     for (const name of (snapshotMode ? "theme" : relative).split("/")) {
@@ -261,10 +262,10 @@ async function manageSnapshot(mode, stateRoot, source, expected) {
   }
 }
 
-const [first, second, third, fourth] = process.argv.slice(2);
+const [first, second, third, fourth, pinnedState] = process.argv.slice(2);
 let pack;
 if (first === "--publish" || first === "--snapshot") {
-  pack = await manageSnapshot(first, second, third, fourth);
+  pack = await manageSnapshot(first, second, third, fourth, pinnedState);
 } else {
   if (!first || !second) throw new Error("Expected source and stage directories");
   pack = await snapshot(await fs.realpath(first));

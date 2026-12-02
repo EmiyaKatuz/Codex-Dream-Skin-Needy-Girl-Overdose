@@ -125,6 +125,12 @@ public sealed class ThemeStore(string root)
         }
         var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(preferences);
         if (bytes.Length > 262144) throw new StoreException("invalidData");
+        if (OperatingSystem.IsWindows())
+        {
+            SafeFiles.CheckPath(PreferencesPath);
+            DreamSkin.Security.ManagedThemeDirectory.WriteAtomic(PreferencesPath, bytes);
+            return;
+        }
         SafeFiles.CheckPath(Root);
         Directory.CreateDirectory(Root);
         var temporary = Path.Combine(Root, ".theme-preferences-" + Guid.NewGuid().ToString("N") + ".tmp");
@@ -161,27 +167,17 @@ public sealed class ThemeStore(string root)
     public void Recycle(SavedTheme selected, Action<string> recycle)
     {
         using var library = DreamSkin.Security.ManagedThemeDirectory.Pin(SavedRoot, false);
-        // Validate the namespace before creating a staging directory.
         ValidateDeletion(selected);
-        string quarantine = Path.Combine(SavedRoot, ".theme-trash-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(quarantine);
-        try
+        // Restore in Explorer returns the entry directly to the saved theme library.
+        string name = Path.GetFileName(selected.Directory);
+        string quarantine = Path.Combine(SavedRoot, name[..Math.Min(name.Length, 47)] + "-" + Guid.NewGuid().ToString("N"));
+        DreamSkin.Security.ManagedThemeDirectory.Move(selected.Directory, quarantine, () => ValidateDeletion(selected));
+        try { recycle(quarantine); }
+        catch
         {
-            using var staging = DreamSkin.Security.ManagedThemeDirectory.Pin(quarantine, false);
-            string staged = Path.Combine(quarantine, Path.GetFileName(selected.Directory));
-            DreamSkin.Security.ManagedThemeDirectory.Move(selected.Directory, staged, () => ValidateDeletion(selected));
-            try { recycle(staged); }
-            catch
-            {
-                if (Directory.Exists(staged))
-                    DreamSkin.Security.ManagedThemeDirectory.Move(staged, selected.Directory, null);
-                throw;
-            }
-        }
-        finally
-        {
-            // Preserve the selection in quarantine if restoring its name failed.
-            if (!Directory.EnumerateFileSystemEntries(quarantine).Any()) Directory.Delete(quarantine, false);
+            if (Directory.Exists(quarantine))
+                DreamSkin.Security.ManagedThemeDirectory.Move(quarantine, selected.Directory, null);
+            throw;
         }
     }
 

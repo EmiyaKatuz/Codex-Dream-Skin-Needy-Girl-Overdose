@@ -190,7 +190,7 @@ namespace DreamSkin.Security
                         {
                             stream.Write(bytes, 0, bytes.Length);
                             stream.Flush(true);
-                            RenameHandle(handle, full, true);
+                            RenameHandle(handle, Path.GetFileName(full), true);
                         }
                         catch { MarkForDeletion(handle); throw; }
                     }
@@ -202,17 +202,28 @@ namespace DreamSkin.Security
         // validated before handoff to the system Recycle Bin.
         public static void Move(string source, string destination, Action validate)
         {
+            MoveSibling(source, destination, validate, true);
+        }
+
+        public static void MoveFile(string source, string destination)
+        {
+            MoveSibling(source, destination, null, false);
+        }
+
+        private static void MoveSibling(string source, string destination, Action validate, bool directory)
+        {
             var from = Path.GetFullPath(source);
             var to = Path.GetFullPath(destination);
+            if (!String.Equals(Path.GetDirectoryName(from), Path.GetDirectoryName(to), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Theme directory renames require the same pinned parent.");
             using (Pin(Path.GetDirectoryName(from), false))
-            using (Pin(Path.GetDirectoryName(to), false))
             {
                 HandleInfo info;
                 using (var handle = Open(from, true, out info))
                 {
-                    if ((info.Attributes & FileAttributes.Directory) == 0) throw new IOException("Expected a directory.");
+                    if (directory != ((info.Attributes & FileAttributes.Directory) != 0)) throw new IOException("Theme entry type changed.");
                     if (validate != null) validate();
-                    RenameHandle(handle, to, false);
+                    RenameHandle(handle, Path.GetFileName(to), false);
                 }
             }
         }
