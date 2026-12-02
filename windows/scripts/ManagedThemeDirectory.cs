@@ -222,7 +222,7 @@ namespace DreamSkin.Security
 
         // Rename the opened object itself, including the selection that was
         // validated before handoff to the system Recycle Bin.
-        public static void Move(string source, string destination, Action validate)
+        public static void Move(string source, string destination, Action validate = null)
         {
             MoveSibling(source, destination, validate, true, null);
         }
