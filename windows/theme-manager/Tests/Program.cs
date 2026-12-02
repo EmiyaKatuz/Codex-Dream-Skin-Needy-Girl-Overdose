@@ -84,6 +84,9 @@ try
     {
         using (var pin = DreamSkin.Security.ManagedThemeDirectory.Pin(saved, false))
             Refuses(() => Directory.Move(saved, saved + "-new"), "directory identity held during validation");
+        using (var other = DreamSkin.Security.ManagedThemeDirectory.Pin(active, false))
+            Refuses(() => DreamSkin.Security.ManagedThemeDirectory.MoveValidatedDirectory(saved, saved + "-new", other.Identity),
+                "publication checks the validated directory identity");
         Refuses(() => store.Recycle(selection, staged =>
         {
             Check(!Directory.Exists(saved) && File.Exists(Path.Combine(staged, "theme.json")), "selection quarantined before recycling");
