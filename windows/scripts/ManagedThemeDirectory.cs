@@ -37,6 +37,20 @@ namespace DreamSkin.Security
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, IntPtr data, uint length);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatusBlock
+        {
+            public IntPtr Status;
+            public UIntPtr Information;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtSetInformationFile(SafeFileHandle file, out IoStatusBlock status,
+            IntPtr information, uint length, int informationClass);
+
+        [DllImport("ntdll.dll")]
+        private static extern uint RtlNtStatusToDosError(int status);
+
         private static string Extended(string path)
         {
             if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
@@ -96,6 +110,13 @@ namespace DreamSkin.Security
             }
         }
 
+        private static string FileId(HandleInfo info)
+        {
+            return String.Format("{0:x8}:{1:x8}{2:x8}", info.Volume, info.IndexHigh, info.IndexLow);
+        }
+
+        public string Identity { get; private set; }
+
         public static ManagedThemeDirectory Pin(string path, bool create)
         {
             var lease = new ManagedThemeDirectory();
@@ -112,6 +133,7 @@ namespace DreamSkin.Security
                     // FILE_LIST_DIRECTORY participates in Win32 share-access checks.
                     var handle = Open(component, false, out info, 1);
                     lease.held.Add(handle);
+                    lease.Identity = FileId(info);
                     if ((info.Attributes & FileAttributes.Directory) == 0) throw new IOException("Expected a directory.");
                 }
                 return lease;
@@ -119,23 +141,24 @@ namespace DreamSkin.Security
             catch { lease.Dispose(); throw; }
         }
 
-        public static void RemoveTree(string path)
+        public static void RemoveTree(string path, string expectedIdentity)
         {
             var full = Path.GetFullPath(path);
             using (Pin(Path.GetDirectoryName(full), false))
-                RemoveEntry(full, true, 0);
+                RemoveEntry(full, true, 0, expectedIdentity);
         }
 
-        private static void RemoveEntry(string path, bool requireDirectory, int depth)
+        private static void RemoveEntry(string path, bool requireDirectory, int depth, string expectedIdentity)
         {
             HandleInfo info;
             using (var handle = Open(path, true, out info))
             {
+                CheckIdentity(info, expectedIdentity);
                 if ((info.Attributes & FileAttributes.Directory) != 0)
                 {
                     if (depth > 128) throw new IOException("Theme cleanup exceeds the directory nesting limit.");
                     foreach (var child in Directory.GetFileSystemEntries(Extended(path)))
-                        RemoveEntry(child, false, depth + 1);
+                        RemoveEntry(child, false, depth + 1, null);
                 }
                 else if (requireDirectory) throw new IOException("Expected a managed directory.");
                 MarkForDeletion(handle);
@@ -202,15 +225,27 @@ namespace DreamSkin.Security
         // validated before handoff to the system Recycle Bin.
         public static void Move(string source, string destination, Action validate)
         {
-            MoveSibling(source, destination, validate, true);
+            MoveSibling(source, destination, validate, true, null);
+        }
+
+        public static void MoveValidatedDirectory(string source, string destination, string expectedIdentity)
+        {
+            if (String.IsNullOrEmpty(expectedIdentity)) throw new IOException("Missing staged directory identity.");
+            MoveSibling(source, destination, null, true, expectedIdentity);
+        }
+
+        private static void CheckIdentity(HandleInfo info, string expectedIdentity)
+        {
+            if (!String.IsNullOrEmpty(expectedIdentity) && FileId(info) != expectedIdentity)
+                throw new IOException("Staged theme directory changed.");
         }
 
         public static void MoveFile(string source, string destination)
         {
-            MoveSibling(source, destination, null, false);
+            MoveSibling(source, destination, null, false, null);
         }
 
-        private static void MoveSibling(string source, string destination, Action validate, bool directory)
+        private static void MoveSibling(string source, string destination, Action validate, bool directory, string expectedIdentity)
         {
             var from = Path.GetFullPath(source);
             var to = Path.GetFullPath(destination);
@@ -222,6 +257,7 @@ namespace DreamSkin.Security
                 using (var handle = Open(from, true, out info))
                 {
                     if (directory != ((info.Attributes & FileAttributes.Directory) != 0)) throw new IOException("Theme entry type changed.");
+                    CheckIdentity(info, expectedIdentity);
                     if (validate != null) validate();
                     RenameHandle(handle, Path.GetFileName(to), false);
                 }
@@ -242,8 +278,13 @@ namespace DreamSkin.Security
                 Marshal.WriteByte(data, replace ? (byte)1 : (byte)0);
                 Marshal.WriteInt32(data, lengthOffset, name.Length);
                 Marshal.Copy(name, 0, IntPtr.Add(data, nameOffset), name.Length);
-                if (!SetFileInformationByHandle(handle, 3, data, (uint)length))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                // Pass a single counted filename straight to the filesystem. The
+                // Win32 wrapper expands DOS names, which reopens the destination
+                // parent and conflicts with the directory's write-sharing guard.
+                const int fileRenameInformation = 10;
+                IoStatusBlock result;
+                int status = NtSetInformationFile(handle, out result, data, (uint)length, fileRenameInformation);
+                if (status < 0) throw new Win32Exception((int)RtlNtStatusToDosError(status));
             }
             finally { Marshal.FreeHGlobal(data); }
         }

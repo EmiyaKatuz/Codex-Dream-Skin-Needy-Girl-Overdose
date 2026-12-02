@@ -260,7 +260,8 @@ function Ensure-DreamSkinManagedDirectory {
 function Remove-DreamSkinManagedDirectoryVerified {
   param(
     [Parameter(Mandatory = $true)][string]$Path,
-    [Parameter(Mandatory = $true)][string]$Root
+    [Parameter(Mandatory = $true)][string]$Root,
+    [string]$ExpectedIdentity
   )
   $fullPath = [System.IO.Path]::GetFullPath($Path)
   $fullRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
@@ -273,7 +274,7 @@ function Remove-DreamSkinManagedDirectoryVerified {
     throw "Managed Dream Skin cleanup target is not a directory: $fullPath"
   }
   $parent = Get-DreamSkinDirectoryLease -Path ([System.IO.Path]::GetDirectoryName($fullPath))
-  try { [DreamSkin.Security.ManagedThemeDirectory]::RemoveTree($fullPath) } finally { $parent.Dispose() }
+  try { [DreamSkin.Security.ManagedThemeDirectory]::RemoveTree($fullPath, $ExpectedIdentity) } finally { $parent.Dispose() }
   if (Test-Path -LiteralPath $fullPath -ErrorAction Stop) {
     throw "Managed Dream Skin cleanup was not verified: $fullPath"
   }
@@ -1894,6 +1895,7 @@ function Import-DreamSkinThemeZip {
   $leases = [System.Collections.Generic.List[IDisposable]]::new()
   $workRoot = Join-Path $paths.Root ('.theme-import-work-' + [guid]::NewGuid().ToString('N'))
   $publishStage = $null
+  $stageIdentity = $null
   try {
     try { $acquired = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
     if (-not $acquired) { throw 'Another theme import is still running; try again shortly.' }
@@ -2071,6 +2073,7 @@ function Import-DreamSkinThemeZip {
     $publishStage = Join-Path $paths.Saved ('.theme-import-' + [guid]::NewGuid().ToString('N'))
     $stageLease = Get-DreamSkinDirectoryLease -Path $publishStage -Create
     try {
+      $stageIdentity = $stageLease.Identity
       $imageName = [System.IO.Path]::GetFileName($source.ImagePath)
       $stagedImage = Join-Path $publishStage $imageName
       Assert-DreamSkinNoReparseComponents -Path $stagedImage
@@ -2130,7 +2133,7 @@ function Import-DreamSkinThemeZip {
         Write-DreamSkinThemeReplacementJournal -Paths $paths `
           -JournalPath $replacementJournalPath -Journal $replacementJournal
       }
-      [DreamSkin.Security.ManagedThemeDirectory]::Move($publishStage, $destination, $null)
+      [DreamSkin.Security.ManagedThemeDirectory]::MoveValidatedDirectory($publishStage, $destination, $stageIdentity)
       $publishedDestination = $true
       $publishStage = $null
       if ($replacementJournal) {
@@ -2157,8 +2160,8 @@ function Import-DreamSkinThemeZip {
           if (Test-Path -LiteralPath $destination -ErrorAction Stop) {
             Assert-DreamSkinNoReparseComponents -Path $destination
             $quarantine = Join-Path $paths.Saved ('.theme-failed-' + [guid]::NewGuid().ToString('N'))
-            [DreamSkin.Security.ManagedThemeDirectory]::Move($destination, $quarantine, $null)
-            Remove-DreamSkinManagedDirectoryVerified -Path $quarantine -Root $paths.Root
+            [DreamSkin.Security.ManagedThemeDirectory]::MoveValidatedDirectory($destination, $quarantine, $stageIdentity)
+            Remove-DreamSkinManagedDirectoryVerified -Path $quarantine -Root $paths.Root -ExpectedIdentity $stageIdentity
           }
           if (Test-Path -LiteralPath $destination -ErrorAction Stop) {
             throw 'published destination remains'
@@ -2273,8 +2276,8 @@ function Import-DreamSkinThemeZip {
   } finally {
     foreach ($lease in $leases) { $lease.Dispose() }
     try {
-      if ($publishStage -and (Test-Path -LiteralPath $publishStage)) {
-        Remove-DreamSkinManagedDirectoryVerified -Path $publishStage -Root $paths.Root
+      if ($publishStage -and $stageIdentity -and (Test-Path -LiteralPath $publishStage)) {
+        Remove-DreamSkinManagedDirectoryVerified -Path $publishStage -Root $paths.Root -ExpectedIdentity $stageIdentity
       }
       if (Test-Path -LiteralPath $workRoot) {
         Remove-DreamSkinManagedDirectoryVerified -Path $workRoot -Root $paths.Root
