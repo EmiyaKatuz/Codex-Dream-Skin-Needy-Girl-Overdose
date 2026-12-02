@@ -528,33 +528,7 @@ async function loadSafeCss(assetsRoot) {
   }
 }
 
-export async function loadTheme(themeDir, preferenceOptions = {}) {
-  const requestedRoot = themeDir ?? path.join(root, "assets");
-  const configPath = path.join(requestedRoot, "theme.json");
-  let assetsRoot;
-  let canonicalConfigPath;
-  try {
-    [assetsRoot, canonicalConfigPath] = await Promise.all([
-      fs.realpath(requestedRoot),
-      fs.realpath(configPath),
-    ]);
-  } catch (error) {
-    if (themeDir && error.code === "ENOENT") {
-      throw new Error(`Explicit theme directory is missing theme.json: ${configPath}`);
-    }
-    throw error;
-  }
-  assertContainedPath(assetsRoot, canonicalConfigPath, "Theme config");
-  let config;
-  try {
-    config = await fs.readFile(canonicalConfigPath, "utf8");
-  } catch (error) {
-    if (themeDir && error.code === "ENOENT") {
-      throw new Error(`Explicit theme directory is missing theme.json: ${configPath}`);
-    }
-    throw error;
-  }
-  const raw = JSON.parse(config);
+async function normalizeRuntimeTheme(raw, configPath, preferenceOptions) {
   if (raw.schemaVersion !== 1 || typeof raw.image !== "string" || !raw.image) {
     throw new Error(`${configPath} has an unsupported schema or image field`);
   }
@@ -625,6 +599,44 @@ export async function loadTheme(themeDir, preferenceOptions = {}) {
   if (Object.values(art).some((value) => value !== undefined)) {
     theme.art = Object.fromEntries(Object.entries(art).filter(([, value]) => value !== undefined));
   }
+  return theme;
+}
+
+function themeImageExtension(name) {
+  const extension = path.extname(name).toLowerCase();
+  if (![".png", ".jpg", ".jpeg", ".webp"].includes(extension)) {
+    throw new Error(`Unsupported theme image format: ${extension || "missing"}`);
+  }
+  return extension;
+}
+
+export async function loadTheme(themeDir, preferenceOptions = {}) {
+  const requestedRoot = themeDir ?? path.join(root, "assets");
+  const configPath = path.join(requestedRoot, "theme.json");
+  let assetsRoot;
+  let canonicalConfigPath;
+  try {
+    [assetsRoot, canonicalConfigPath] = await Promise.all([
+      fs.realpath(requestedRoot),
+      fs.realpath(configPath),
+    ]);
+  } catch (error) {
+    if (themeDir && error.code === "ENOENT") {
+      throw new Error(`Explicit theme directory is missing theme.json: ${configPath}`);
+    }
+    throw error;
+  }
+  assertContainedPath(assetsRoot, canonicalConfigPath, "Theme config");
+  let config;
+  try {
+    config = await fs.readFile(canonicalConfigPath, "utf8");
+  } catch (error) {
+    if (themeDir && error.code === "ENOENT") {
+      throw new Error(`Explicit theme directory is missing theme.json: ${configPath}`);
+    }
+    throw error;
+  }
+  const theme = await normalizeRuntimeTheme(JSON.parse(config), configPath, preferenceOptions);
   const requestedImagePath = path.join(assetsRoot, theme.image);
   let imagePath;
   try {
@@ -635,10 +647,7 @@ export async function loadTheme(themeDir, preferenceOptions = {}) {
   }
   assertContainedPath(assetsRoot, imagePath, "Theme image");
   const imageStat = await fs.stat(imagePath);
-  const extension = path.extname(theme.image).toLowerCase();
-  if (![".png", ".jpg", ".jpeg", ".webp"].includes(extension)) {
-    throw new Error(`Unsupported theme image format: ${extension || "missing"}`);
-  }
+  const extension = themeImageExtension(theme.image);
   let imageHandle;
   try {
     imageHandle = await fs.open(imagePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
@@ -703,10 +712,23 @@ function invalidateStaticPayloadAssets() {
 }
 
 export async function loadPayload(themeDir, { motionSettingsPath = getMotionSettingsPath(), ...preferenceOptions } = {}) {
+  return buildThemePayload(loadTheme(themeDir, preferenceOptions), motionSettingsPath);
+}
+
+export async function validateSnapshotPayload({ theme: raw, image, css }) {
+  const theme = await normalizeRuntimeTheme(raw, "theme.json", {});
+  const safeCss = css ? decodeAndValidateSafeCss(css) : null;
+  await buildThemePayload({
+    theme, art: image, extension: themeImageExtension(theme.image),
+    safeCssRuntime: safeCss?.runtimeSource ?? "", safeCssStatus: safeCss ? "validated" : "none",
+  }, getMotionSettingsPath());
+}
+
+async function buildThemePayload(themeInput, motionSettingsPath) {
   const startedAt = performance.now();
   const [staticAssets, loaded, motionPreferences] = await Promise.all([
     loadStaticPayloadAssets(),
-    loadTheme(themeDir, preferenceOptions),
+    themeInput,
     readMotionPreferences(motionSettingsPath),
   ]);
   const { css: baseCss, template, internetAngelCss, internetAngelTemplate, motionCss, motionTemplate } = staticAssets;

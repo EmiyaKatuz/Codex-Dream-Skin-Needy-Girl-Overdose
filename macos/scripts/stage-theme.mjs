@@ -1,8 +1,6 @@
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { decodeAndValidateSafeCss } from "../assets/safe-css-validator.mjs";
 import { runtimeThemeContentFingerprint } from "./theme-content-fingerprint.mjs";
@@ -222,6 +220,11 @@ async function manageSnapshot(mode, stateRoot, source, expected, pinnedState) {
     const pack = await snapshot(sourceRoot);
     if (expected && pack.contentFingerprint !== expected) throw new Error("Saved theme fingerprint changed");
 
+    // Validate the same immutable buffers used to publish the active theme or
+    // rollback snapshot. A macOS volume/file-ID alias is only for filesystem I/O.
+    const { validateSnapshotPayload } = await import("./injector.mjs");
+    await validateSnapshotPayload(pack);
+
     if (snapshotMode) {
       const transaction = await pinDirectory(path.join(root, path.dirname(relative)), handles);
       stageEntry = path.join(transaction, "active-before");
@@ -230,13 +233,9 @@ async function manageSnapshot(mode, stateRoot, source, expected, pinnedState) {
       stageEntry = await fs.mkdtemp(path.join(root, ".theme-switch."));
     }
     stage = await pinDirectory(stageEntry, handles);
-    stagedFiles.push(pack.theme.image, "theme.css", "theme.json");
-    await writeSnapshot(stage, pack);
-    const validator = fileURLToPath(new URL("./injector.mjs", import.meta.url));
-    const check = spawnSync(process.execPath, [validator, "--check-payload", "--theme-dir", stage], { stdio: "ignore" });
-    if (check.status !== 0) throw new Error("Theme pack failed payload validation");
-
     if (snapshotMode) {
+      stagedFiles.push(pack.theme.image, "theme.css", "theme.json");
+      await writeSnapshot(stage, pack);
       retained = true;
       return pack;
     }

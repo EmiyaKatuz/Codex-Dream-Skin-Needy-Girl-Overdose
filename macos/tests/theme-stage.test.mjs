@@ -109,6 +109,16 @@ try {
   await fs.unlink(active);
   await runStage("--publish", state, saved);
   const original = await fs.readFile(path.join(active, "dream-reference.jpg"));
+  const activeConfig = await fs.readFile(path.join(active, "theme.json"));
+  const savedConfig = JSON.parse(activeConfig);
+  await fs.writeFile(path.join(saved, "theme.json"), JSON.stringify({ ...savedConfig, art: { focusX: 2 } }));
+  await assert.rejects(runStage("--publish", state, saved), /theme.json has an invalid art.focusX field/);
+  await fs.writeFile(path.join(saved, "theme.json"), activeConfig);
+  await fs.writeFile(path.join(saved, "dream-reference.jpg"), original.subarray(0, 1024));
+  await assert.rejects(runStage("--publish", state, saved), /Theme background image failed full pixel decoding/);
+  assert.deepEqual(await fs.readFile(path.join(active, "theme.json")), activeConfig);
+  assert.deepEqual(await fs.readFile(path.join(active, "dream-reference.jpg")), original);
+  await fs.writeFile(path.join(saved, "dream-reference.jpg"), original);
   const transaction = path.join(state, ".community-apply-test");
   await fs.mkdir(transaction);
   const rollback = path.join(transaction, "active-before");
