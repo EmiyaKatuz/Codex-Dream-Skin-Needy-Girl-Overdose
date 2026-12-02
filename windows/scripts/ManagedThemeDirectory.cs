@@ -1,9 +1,11 @@
 // Windows PowerShell 5.1 also compiles this source using its C# 5 compiler.
-#pragma warning disable 8600, 8603, 8604, 8618, 8625
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
+#if NET8_0_OR_GREATER
+using System.Diagnostics.CodeAnalysis;
+#endif
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -72,12 +74,22 @@ namespace DreamSkin.Security
             catch { handle.Dispose(); throw; }
         }
 
+        private static string ParentPath(string path)
+        {
+            var parent = Path.GetDirectoryName(path);
+            if (parent == null) throw new IOException("Expected an entry below the volume root.");
+            return parent;
+        }
+
+#if NET8_0_OR_GREATER
+        [return: MaybeNull]
+#endif
         public static byte[] ReadBoundedFile(string path, int maximumBytes)
         {
             string full = Path.GetFullPath(path);
             try
             {
-                using (Pin(Path.GetDirectoryName(full), false))
+                using (Pin(ParentPath(full), false))
                 {
                     HandleInfo info;
                     const uint genericRead = 0x80000000;
@@ -114,6 +126,11 @@ namespace DreamSkin.Security
             return String.Format("{0:x8}:{1:x8}{2:x8}", info.Volume, info.IndexHigh, info.IndexLow);
         }
 
+        private ManagedThemeDirectory()
+        {
+            Identity = String.Empty;
+        }
+
         public string Identity { get; private set; }
 
         public static ManagedThemeDirectory Pin(string path, bool create)
@@ -122,8 +139,14 @@ namespace DreamSkin.Security
             try
             {
                 var chain = new Stack<DirectoryInfo>();
-                for (var dir = new DirectoryInfo(Path.GetFullPath(path)); dir != null; dir = dir.Parent)
-                    chain.Push(dir);
+                var directory = new DirectoryInfo(Path.GetFullPath(path));
+                while (true)
+                {
+                    chain.Push(directory);
+                    var parent = directory.Parent;
+                    if (parent == null) break;
+                    directory = parent;
+                }
                 while (chain.Count != 0)
                 {
                     string component = chain.Pop().FullName;
@@ -143,7 +166,7 @@ namespace DreamSkin.Security
         public static void RemoveTree(string path, string expectedIdentity)
         {
             var full = Path.GetFullPath(path);
-            using (Pin(Path.GetDirectoryName(full), false))
+            using (Pin(ParentPath(full), false))
                 RemoveEntry(full, true, 0, expectedIdentity);
         }
 
@@ -157,7 +180,7 @@ namespace DreamSkin.Security
                 {
                     if (depth > 128) throw new IOException("Theme cleanup exceeds the directory nesting limit.");
                     foreach (var child in Directory.GetFileSystemEntries(Extended(path)))
-                        RemoveEntry(child, false, depth + 1, null);
+                        RemoveEntry(child, false, depth + 1, String.Empty);
                 }
                 else if (requireDirectory) throw new IOException("Expected a managed directory.");
                 MarkForDeletion(handle);
@@ -179,7 +202,7 @@ namespace DreamSkin.Security
         public static void RemoveFile(string path)
         {
             var full = Path.GetFullPath(path);
-            using (Pin(Path.GetDirectoryName(full), false))
+            using (Pin(ParentPath(full), false))
             {
                 try
                 {
@@ -197,7 +220,7 @@ namespace DreamSkin.Security
         public static void WriteAtomic(string destination, byte[] bytes)
         {
             string full = Path.GetFullPath(destination);
-            string parent = Path.GetDirectoryName(full);
+            string parent = ParentPath(full);
             using (Pin(parent, false))
             {
                 string temporary = Path.Combine(parent, ".theme-write-" + Guid.NewGuid().ToString("N"));
@@ -222,9 +245,13 @@ namespace DreamSkin.Security
 
         // Rename the opened object itself, including the selection that was
         // validated before handoff to the system Recycle Bin.
-        public static void Move(string source, string destination, Action validate = null)
+        public static void Move(string source, string destination,
+#if NET8_0_OR_GREATER
+            [AllowNull]
+#endif
+            Action validate = null)
         {
-            MoveSibling(source, destination, validate, true, null);
+            MoveSibling(source, destination, validate, true, String.Empty);
         }
 
         public static void MoveValidatedDirectory(string source, string destination, string expectedIdentity)
@@ -241,16 +268,20 @@ namespace DreamSkin.Security
 
         public static void MoveFile(string source, string destination)
         {
-            MoveSibling(source, destination, null, false, null);
+            MoveSibling(source, destination, null, false, String.Empty);
         }
 
-        private static void MoveSibling(string source, string destination, Action validate, bool directory, string expectedIdentity)
+        private static void MoveSibling(string source, string destination,
+#if NET8_0_OR_GREATER
+            [AllowNull]
+#endif
+            Action validate, bool directory, string expectedIdentity)
         {
             var from = Path.GetFullPath(source);
             var to = Path.GetFullPath(destination);
-            if (!String.Equals(Path.GetDirectoryName(from), Path.GetDirectoryName(to), StringComparison.OrdinalIgnoreCase))
+            if (!String.Equals(ParentPath(from), ParentPath(to), StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Theme directory renames require the same pinned parent.");
-            using (Pin(Path.GetDirectoryName(from), false))
+            using (Pin(ParentPath(from), false))
             {
                 HandleInfo info;
                 using (var handle = Open(from, true, out info))
