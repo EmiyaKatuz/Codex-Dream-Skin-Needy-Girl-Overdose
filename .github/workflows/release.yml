@@ -25,6 +25,7 @@ concurrency:
 jobs:
   guard:
     name: Prepare release candidate
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -110,12 +111,23 @@ jobs:
           fi
 
           tag_sha="$(git ls-remote origin "refs/tags/$tag" | awk 'NR == 1 { print $1 }')"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -z "$tag_sha" ]]; then
+            echo "Manual release retries require an existing $tag." >&2
+            exit 1
+          fi
           if [[ -n "$tag_sha" ]]; then
             tag_commit="$(git rev-parse "$tag_sha^{commit}" 2>/dev/null || true)"
             [[ -n "$tag_commit" ]] || {
               echo "Existing $tag is not a commit-backed tag." >&2
               exit 1
             }
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              git merge-base --is-ancestor "$tag_commit" "$event_sha" || {
+                echo "The release tag must belong to main history." >&2
+                exit 1
+              }
+              release_sha="$tag_commit"
+            fi
             tagged_macos="$(git show "$tag_commit:macos/VERSION" | tr -d '[:space:]')"
             tagged_windows="$(git show "$tag_commit:windows/VERSION" | tr -d '[:space:]')"
             tagged_linux="$(git show "$tag_commit:linux/VERSION" | tr -d '[:space:]')"
@@ -320,6 +332,10 @@ jobs:
             }
             exit 0
           fi
+          [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ]] || {
+            echo "Only a version bump on main may create a release tag." >&2
+            exit 1
+          }
           created="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
             -f "ref=refs/tags/$TAG" -f "sha=$RELEASE_SHA" --jq '.object.sha')"
           [[ "$created" == "$RELEASE_SHA" ]] || {
