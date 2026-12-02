@@ -109,7 +109,8 @@ namespace DreamSkin.Security
                     string component = chain.Pop().FullName;
                     if (create && !Directory.Exists(component)) Directory.CreateDirectory(component);
                     HandleInfo info;
-                    var handle = Open(component, false, out info);
+                    // FILE_LIST_DIRECTORY participates in Win32 share-access checks.
+                    var handle = Open(component, false, out info, 1);
                     lease.held.Add(handle);
                     if ((info.Attributes & FileAttributes.Directory) == 0) throw new IOException("Expected a directory.");
                 }

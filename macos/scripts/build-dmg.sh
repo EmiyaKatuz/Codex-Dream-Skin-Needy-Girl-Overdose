@@ -88,12 +88,13 @@ MOUNTED_ENGINE="$MOUNTED_APP/Contents/Resources/engine"
   || { printf 'Mounted default theme differs from the customized Internet Angel JPEG preset.\n' >&2; exit 1; }
 [ -f "$MOUNTED_ENGINE/assets/selectors.json" ] \
   || { printf 'Mounted app is missing the selector contract.\n' >&2; exit 1; }
-for motion_asset in theme-motion.js theme-motion.css motion-settings.mjs motion-payload.mjs \
-  theme-preferences.mjs css-predicate-cache.mjs retired-theme-migration.mjs retired-theme-catalog.json; do
-  [ -s "$MOUNTED_ENGINE/assets/$motion_asset" ] \
-    || { printf 'Mounted app is missing a motion asset: %s\n' "$motion_asset" >&2; exit 1; }
-  /usr/bin/cmp -s "$ROOT/assets/$motion_asset" "$MOUNTED_ENGINE/assets/$motion_asset" \
-    || { printf 'Mounted motion asset differs from source: %s\n' "$motion_asset" >&2; exit 1; }
+for runtime_asset in theme-motion.js theme-motion.css motion-settings.mjs motion-payload.mjs \
+  theme-preferences.mjs css-predicate-cache.mjs retired-theme-migration.mjs retired-theme-catalog.json \
+  cdp-browser-session.mjs decode-theme-image.mjs image-decoder.wasm image-decoder-LICENSE.txt; do
+  [ -s "$MOUNTED_ENGINE/assets/$runtime_asset" ] \
+    || { printf 'Mounted app is missing a runtime asset: %s\n' "$runtime_asset" >&2; exit 1; }
+  /usr/bin/cmp -s "$ROOT/assets/$runtime_asset" "$MOUNTED_ENGINE/assets/$runtime_asset" \
+    || { printf 'Mounted runtime asset differs from source: %s\n' "$runtime_asset" >&2; exit 1; }
 done
 for runtime_script in apply-community-theme-macos.sh snapshot-active-theme-macos.sh \
   theme-switch-lock-macos.sh localization-macos.sh motion-settings-macos.sh migrate-retired-themes-macos.sh; do
@@ -106,6 +107,8 @@ done
 [ -s "$MOUNTED_ENGINE/scripts/check-image-dimensions.mjs" ] \
   && [ ! -x "$MOUNTED_ENGINE/scripts/check-image-dimensions.mjs" ] \
   || { printf 'Mounted image-dimension helper has unsafe or missing permissions.\n' >&2; exit 1; }
+/usr/bin/cmp -s "$ROOT/scripts/read-state-macos.pl" "$MOUNTED_ENGINE/scripts/read-state-macos.pl" \
+  || { printf 'Mounted state reader differs from source.\n' >&2; exit 1; }
 for excluded in build-client-release.sh build-dmg.sh build-menubar-app.sh build-release.sh \
   generate-app-icon.sh install-menubar-macos.sh prepare-standalone-docs.sh; do
   [ ! -e "$MOUNTED_APP/Contents/Resources/engine/scripts/$excluded" ] \

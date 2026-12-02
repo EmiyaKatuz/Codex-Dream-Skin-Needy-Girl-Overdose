@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 const root = new URL('../../', import.meta.url);
@@ -46,4 +46,19 @@ test('macOS installed and packaged engines require the complete retired-theme mi
   for (const [label, source] of [['installed engine', app], ['app package', build], ['mounted DMG', mounted]]) {
     assert.ok(source.includes('migrate-retired-themes-macos.sh'), `${label} must require migration entry`);
   }
+});
+
+test('SwiftBar upgrades stage the complete packaged engine with the active plugin', async () => {
+  const build = await read('macos/scripts/build-menubar-app.sh');
+  const installer = await read('macos/scripts/install-menubar-macos.sh');
+  const words = (text, name) =>
+    text.match(new RegExp(name + '=\\(([\\s\\S]*?)\\n\\)'))[1].trim().split(/\s+/);
+  const assets = await readdir(new URL('macos/assets/', root), { withFileTypes: true });
+  const expected = [
+    ...words(build, 'RUNTIME_SCRIPTS').map(name => 'scripts/' + name),
+    ...assets.filter(entry => entry.isFile() && !entry.name.startsWith('.')).map(entry => 'assets/' + entry.name),
+    'scripts/install-menubar-macos.sh', 'menubar/codex_dream_skin.10s.sh', 'VERSION',
+    'presets/preset-internet-angel-default/theme.json', 'presets/preset-internet-angel-default/dream-reference.jpg',
+  ];
+  assert.deepEqual(words(installer, 'MENU_RUNTIME_FILES').sort(), expected.sort());
 });

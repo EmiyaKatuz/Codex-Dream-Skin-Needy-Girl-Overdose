@@ -58,6 +58,7 @@ async function launch(t, material = 'system', platform = 'windows') {
     assert.equal(loaded.motionSettingsRejected, false, 'fixture preferences must not fall back to motion off');
     assert.deepEqual(loaded.motionSettings, value, 'the assembled payload must use the requested fixture preferences');
     await page.evaluate(loaded.payload);
+    assert.equal(await page.evaluate(() => window.__CODEX_DREAM_SKIN_STATE__?.imageDecoded), true);
     await page.waitForFunction(() => window.__CODEX_DREAM_SKIN_MOTION_STATE__);
     const actual = await page.evaluate(() => ({mode:window.__CODEX_DREAM_SKIN_MOTION_STATE__.inspect().mode,
       reduced:matchMedia('(prefers-reduced-motion: reduce)').matches}));

@@ -953,6 +953,19 @@ args = [
   }
   Write-DreamSkinState -Path $statePath -State $legacyState
 
+  $aliasParent = Join-Path $temporaryRoot 'state-read-alias'
+  $realParent = Join-Path $temporaryRoot 'state-read-real'
+  [void][System.IO.Directory]::CreateDirectory($realParent)
+  Write-DreamSkinState -Path (Join-Path $realParent 'state.json') -State $legacyState
+  New-Item -ItemType Junction -Path $aliasParent -Target $realParent | Out-Null
+  try {
+    $rejected = $false
+    try { $null = Read-DreamSkinState -Path (Join-Path $aliasParent 'state.json') } catch { $rejected = $true }
+    if (-not $rejected) { throw 'Runtime state was read through a directory junction.' }
+  } finally {
+    [System.IO.Directory]::Delete($aliasParent)
+  }
+
   $fakePackageRoot = Join-Path $temporaryRoot 'OpenAI.Codex_1.2.3.4_x64__test'
   $fakeExecutable = Join-Path $fakePackageRoot 'app\ChatGPT.exe'
   New-Item -ItemType Directory -Path (Split-Path -Parent $fakeExecutable) -Force | Out-Null

@@ -8,15 +8,6 @@ set -euo pipefail
 
 DESTINATION=""
 LOCK_TOKEN=""
-SNAPSHOT_COMPLETE="false"
-
-cleanup_snapshot() {
-  if [ "$SNAPSHOT_COMPLETE" != "true" ] && [ -n "${DESTINATION:-}" ] && [ -d "$DESTINATION" ]; then
-    /bin/rm -rf "$DESTINATION"
-  fi
-}
-trap cleanup_snapshot EXIT
-
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --destination) DESTINATION="${2:-}"; shift 2 ;;
@@ -44,11 +35,6 @@ case "$parent_real/" in "$state_root_real/.community-apply-"*/) ;; *) fail "Acti
 [ -d "$THEME_DIR" ] && [ ! -L "$THEME_DIR" ] || fail "There is no regular active theme to snapshot."
 
 ensure_node_runtime
-/bin/mkdir "$DESTINATION"
-/bin/chmod 700 "$DESTINATION"
-result="$("$NODE" "$SCRIPT_DIR/stage-theme.mjs" "$THEME_DIR" "$DESTINATION")" \
-  || fail "The active theme changed while its rollback snapshot was captured."
-"$NODE" "$INJECTOR" --check-payload --theme-dir "$DESTINATION" >/dev/null \
-  || fail "The active theme could not be validated for rollback."
-SNAPSHOT_COMPLETE="true"
+result="$("$NODE" "$SCRIPT_DIR/stage-theme.mjs" --snapshot "$STATE_ROOT" "$DESTINATION")" \
+  || fail "The active theme could not be captured and validated for rollback."
 /usr/bin/printf '%s\n' "$result"

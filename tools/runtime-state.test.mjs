@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +41,10 @@ for (const [platform, command, state] of readers) {
     for (const target of [parent, path.join(dir, "linked-file"), path.join(dir, "linked-dir/state.json")]) {
       assert.notEqual(read(target).status, 0);
     }
+    const alias = path.join(dir, "second-link");
+    await link(file, alias);
+    assert.notEqual(read().status, 0);
+    await rm(alias);
     for (const invalid of ["", valid.padEnd(65537, " "), JSON.stringify({ ...state, port: "9341" }),
       JSON.stringify({ ...state, unexpected: true }), valid.replace("{", '{"p\\u006frt":9341,')]) {
       await writeFile(file, invalid);

@@ -190,13 +190,17 @@ async function commitSnapshot(active, stage, stagedFiles, pack) {
   }
 }
 
-async function publish(stateRoot, source, expected) {
+async function manageSnapshot(mode, stateRoot, source, expected) {
   const relative = path.relative(stateRoot, source);
   if (!/^(?:themes\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}|(?:\.community-apply-[^/]+|recovery\/community-[^/]+)\/active-before)$/.test(relative)) {
     throw new Error("Invalid theme source directory");
   }
+  if (mode === "--snapshot" && !/^\.community-apply-[^/]+\/active-before$/.test(relative)) {
+    throw new Error("Invalid rollback snapshot destination");
+  }
   const handles = [];
   let stage, stageEntry;
+  let retained = false;
   const stagedFiles = [];
   try {
     // HOME may be a platform alias. Follow it once, then pin every managed
@@ -209,12 +213,21 @@ async function publish(stateRoot, source, expected) {
     for (const name of ["Library", "Application Support", "CodexDreamSkinStudio"]) {
       root = await pinDirectory(path.join(root, name), handles);
     }
-    let library = root;
-    for (const name of relative.split("/")) library = await pinDirectory(path.join(library, name), handles);
-    const pack = await snapshot(library);
+    const snapshotMode = mode === "--snapshot";
+    let sourceRoot = root;
+    for (const name of (snapshotMode ? "theme" : relative).split("/")) {
+      sourceRoot = await pinDirectory(path.join(sourceRoot, name), handles);
+    }
+    const pack = await snapshot(sourceRoot);
     if (expected && pack.contentFingerprint !== expected) throw new Error("Saved theme fingerprint changed");
 
-    stageEntry = await fs.mkdtemp(path.join(root, ".theme-switch."));
+    if (snapshotMode) {
+      const transaction = await pinDirectory(path.join(root, path.dirname(relative)), handles);
+      stageEntry = path.join(transaction, "active-before");
+      await fs.mkdir(stageEntry, { mode: 0o700 });
+    } else {
+      stageEntry = await fs.mkdtemp(path.join(root, ".theme-switch."));
+    }
     stage = await pinDirectory(stageEntry, handles);
     stagedFiles.push(pack.theme.image, "theme.css", "theme.json");
     await writeSnapshot(stage, pack);
@@ -222,6 +235,10 @@ async function publish(stateRoot, source, expected) {
     const check = spawnSync(process.execPath, [validator, "--check-payload", "--theme-dir", stage], { stdio: "ignore" });
     if (check.status !== 0) throw new Error("Theme pack failed payload validation");
 
+    if (snapshotMode) {
+      retained = true;
+      return pack;
+    }
     await makeDirectory(path.join(root, "theme"));
     const active = await pinDirectory(path.join(root, "theme"), handles);
     await commitSnapshot(active, stage, stagedFiles, pack);
@@ -232,7 +249,7 @@ async function publish(stateRoot, source, expected) {
     return pack;
   } finally {
     try {
-      if (stage) {
+      if (stage && !retained) {
         for (const name of stagedFiles) await unlinkIfPresent(path.join(stage, name));
         const current = await fs.lstat(stageEntry, { bigint: true });
         const pinned = await fs.stat(stage, { bigint: true });
@@ -246,8 +263,8 @@ async function publish(stateRoot, source, expected) {
 
 const [first, second, third, fourth] = process.argv.slice(2);
 let pack;
-if (first === "--publish") {
-  pack = await publish(second, third, fourth);
+if (first === "--publish" || first === "--snapshot") {
+  pack = await manageSnapshot(first, second, third, fourth);
 } else {
   if (!first || !second) throw new Error("Expected source and stage directories");
   pack = await snapshot(await fs.realpath(first));
