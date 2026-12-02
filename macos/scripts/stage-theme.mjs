@@ -1,13 +1,11 @@
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import { decodeAndValidateSafeCss } from "../assets/safe-css-validator.mjs";
 import { runtimeThemeContentFingerprint } from "./theme-content-fingerprint.mjs";
-
-const [sourceDirArg, stageDirArg] = process.argv.slice(2);
-if (!sourceDirArg || !stageDirArg) {
-  throw new Error("Usage: stage-theme.mjs <source-theme-dir> <stage-dir>");
-}
 
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -44,7 +42,13 @@ async function readStableFile(filePath, label, maxBytes) {
     const before = await handle.stat();
     if (!before.isFile()) throw new Error(`${label} must be a regular file`);
     if (before.size > maxBytes) throw new Error(`${label} is larger than ${maxBytes} bytes`);
-    const bytes = await handle.readFile();
+    const bytes = Buffer.alloc(before.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw new Error(`${label} changed while it was being staged`);
+      offset += bytesRead;
+    }
     const after = await handle.stat();
     if (!sameStat(before, after)) {
       throw new Error(`${label} changed while it was being staged`);
@@ -76,7 +80,7 @@ function decodeJson(bytes, label) {
 }
 
 async function writeExclusive(filePath, bytes) {
-  const temporary = `${filePath}.${process.pid}.tmp`;
+  const temporary = path.join(path.dirname(filePath), `.theme-write-${randomUUID()}`);
   try {
     await fs.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
     await fs.rename(temporary, filePath);
@@ -85,11 +89,7 @@ async function writeExclusive(filePath, bytes) {
   }
 }
 
-async function main() {
-  const sourceRoot = await fs.realpath(sourceDirArg);
-  const sourceStat = await fs.stat(sourceRoot);
-  if (!sourceStat.isDirectory()) throw new Error("Theme source must be a directory");
-
+async function snapshot(sourceRoot) {
   const configPath = path.join(sourceRoot, "theme.json");
   const config = await readStableFile(configPath, "Theme config", MAX_CONFIG_BYTES);
   const theme = decodeJson(config.bytes, "Theme config");
@@ -99,8 +99,8 @@ async function main() {
   if (path.basename(theme.image) !== theme.image) {
     throw new Error("Theme image must stay inside its theme directory");
   }
-  if (theme.image === "theme.json") {
-    throw new Error("Theme image must not replace theme.json");
+  if ([".", "..", "theme.json", "theme.css"].includes(theme.image.toLowerCase())) {
+    throw new Error("Theme image must use a distinct filename");
   }
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(theme.image)) {
     throw new Error("Theme image contains control characters");
@@ -115,22 +115,144 @@ async function main() {
   if (image.bytes.length < 1) throw new Error("Theme image is empty");
   if (safeCss) decodeAndValidateSafeCss(safeCss.bytes);
 
-  const stageRoot = await fs.realpath(stageDirArg);
-  const stageStat = await fs.stat(stageRoot);
-  if (!stageStat.isDirectory()) throw new Error("Theme stage must be a directory");
-  assertContained(stageRoot, path.join(stageRoot, "theme.json"), "Staged theme config");
-  assertContained(stageRoot, path.join(stageRoot, theme.image), "Staged theme image");
-
-  // Write both files from the already-open, stable descriptors. The caller
-  // publishes the image first and theme.json last, so the watcher only ever
-  // observes a complete pair; subsequent source edits cannot race the copy.
-  await writeExclusive(path.join(stageRoot, theme.image), image.bytes);
-  if (safeCss) await writeExclusive(path.join(stageRoot, "theme.css"), safeCss.bytes);
-  await writeExclusive(path.join(stageRoot, "theme.json"), config.bytes);
-  process.stdout.write(JSON.stringify({
-    image: theme.image,
+  return {
+    theme, config: config.bytes, image: image.bytes, css: safeCss?.bytes,
     contentFingerprint: runtimeThemeContentFingerprint(theme, image.bytes, safeCss?.bytes ?? null),
-  }));
+  };
 }
 
-await main();
+async function writeSnapshot(directory, pack) {
+  await writeExclusive(path.join(directory, pack.theme.image), pack.image);
+  if (pack.css) await writeExclusive(path.join(directory, "theme.css"), pack.css);
+  await writeExclusive(path.join(directory, "theme.json"), pack.config);
+}
+
+// Darwin's volume/file-ID namespace and Linux's descriptor filesystem name
+// the opened directory itself, even after a rename. Keep each handle live
+// while its children are accessed and verify filesystem support before use.
+async function pinDirectory(directory, handles) {
+  const handle = await fs.open(directory, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+  handles.push(handle);
+  const stat = await handle.stat({ bigint: true });
+  const pinned = process.platform === "darwin"
+    ? `/.vol/${stat.dev}/${stat.ino}`
+    : `/proc/${process.pid}/fd/${handle.fd}`;
+  const resolved = await fs.stat(pinned, { bigint: true });
+  if (resolved.dev !== stat.dev || resolved.ino !== stat.ino || !resolved.isDirectory()) {
+    throw new Error("Cannot pin the managed theme directory");
+  }
+  return pinned;
+}
+
+async function makeDirectory(directory) {
+  try { await fs.mkdir(directory, { mode: 0o700 }); }
+  catch (error) { if (error.code !== "EEXIST") throw error; }
+}
+
+async function unlinkIfPresent(file) {
+  try { await fs.unlink(file); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+}
+
+async function commitSnapshot(active, stage, stagedFiles, pack) {
+  const changes = [
+    [pack.theme.image, pack.image],
+    ["theme.css", pack.css],
+    ["theme.json", pack.config],
+  ];
+  const committed = [];
+  try {
+    for (const [name, content] of changes) {
+      const target = path.join(active, name);
+      const backupName = `.backup-${randomUUID()}`;
+      const backup = path.join(stage, backupName);
+      let existed = true;
+      try {
+        const stat = await fs.lstat(target);
+        if (!stat.isFile()) throw new Error("Active theme entry must be a regular file");
+        await fs.link(target, backup);
+        stagedFiles.push(backupName);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        existed = false;
+      }
+      if (content) await writeExclusive(target, content);
+      else if (existed) await fs.unlink(target);
+      committed.push({ target, backup, existed });
+    }
+  } catch (error) {
+    // Restore the previous image and CSS if the JSON commit marker failed.
+    for (const { target, backup, existed } of committed.reverse()) {
+      if (existed) await fs.rename(backup, target);
+      else await unlinkIfPresent(target);
+    }
+    throw error;
+  }
+}
+
+async function publish(stateRoot, source, expected) {
+  const relative = path.relative(stateRoot, source);
+  if (!/^(?:themes\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}|(?:\.community-apply-[^/]+|recovery\/community-[^/]+)\/active-before)$/.test(relative)) {
+    throw new Error("Invalid theme source directory");
+  }
+  const handles = [];
+  let stage, stageEntry;
+  const stagedFiles = [];
+  try {
+    // HOME may be a platform alias. Follow it once, then pin every managed
+    // component from the home directory down, rejecting links at each open.
+    const home = process.env.HOME;
+    if (stateRoot !== path.join(home, "Library/Application Support/CodexDreamSkinStudio")) {
+      throw new Error("Invalid theme state directory");
+    }
+    let root = await pinDirectory(await fs.realpath(home), handles);
+    for (const name of ["Library", "Application Support", "CodexDreamSkinStudio"]) {
+      root = await pinDirectory(path.join(root, name), handles);
+    }
+    let library = root;
+    for (const name of relative.split("/")) library = await pinDirectory(path.join(library, name), handles);
+    const pack = await snapshot(library);
+    if (expected && pack.contentFingerprint !== expected) throw new Error("Saved theme fingerprint changed");
+
+    stageEntry = await fs.mkdtemp(path.join(root, ".theme-switch."));
+    stage = await pinDirectory(stageEntry, handles);
+    stagedFiles.push(pack.theme.image, "theme.css", "theme.json");
+    await writeSnapshot(stage, pack);
+    const validator = fileURLToPath(new URL("./injector.mjs", import.meta.url));
+    const check = spawnSync(process.execPath, [validator, "--check-payload", "--theme-dir", stage], { stdio: "ignore" });
+    if (check.status !== 0) throw new Error("Theme pack failed payload validation");
+
+    await makeDirectory(path.join(root, "theme"));
+    const active = await pinDirectory(path.join(root, "theme"), handles);
+    await commitSnapshot(active, stage, stagedFiles, pack);
+    const keep = new Set(["theme.json", pack.theme.image, ...(pack.css ? ["theme.css"] : [])]);
+    for (const entry of await fs.readdir(active, { withFileTypes: true })) {
+      if (entry.isFile() && !keep.has(entry.name)) await unlinkIfPresent(path.join(active, entry.name));
+    }
+    return pack;
+  } finally {
+    try {
+      if (stage) {
+        for (const name of stagedFiles) await unlinkIfPresent(path.join(stage, name));
+        const current = await fs.lstat(stageEntry, { bigint: true });
+        const pinned = await fs.stat(stage, { bigint: true });
+        if (current.dev === pinned.dev && current.ino === pinned.ino) await fs.rmdir(stageEntry);
+      }
+    } finally {
+      for (const handle of handles.reverse()) await handle.close();
+    }
+  }
+}
+
+const [first, second, third, fourth] = process.argv.slice(2);
+let pack;
+if (first === "--publish") {
+  pack = await publish(second, third, fourth);
+} else {
+  if (!first || !second) throw new Error("Expected source and stage directories");
+  pack = await snapshot(await fs.realpath(first));
+  await writeSnapshot(await fs.realpath(second), pack);
+}
+process.stdout.write(JSON.stringify({
+  image: pack.theme.image, name: pack.theme.name, contentFingerprint: pack.contentFingerprint,
+}));

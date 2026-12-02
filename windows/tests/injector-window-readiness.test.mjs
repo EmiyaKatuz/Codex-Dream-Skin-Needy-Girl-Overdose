@@ -180,6 +180,7 @@ function makeDomFixture({
   };
   const window = {
     __CODEX_DREAM_SKIN_STATE__: {
+      imageDecoded: true,
       version: expectedVersion,
       themeId: "fixture-theme",
       revision: "fixture-revision",

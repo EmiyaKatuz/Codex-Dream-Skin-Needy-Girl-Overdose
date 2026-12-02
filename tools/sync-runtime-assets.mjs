@@ -142,6 +142,14 @@ const sourceImageMetadata = await fs.readFile(
   "utf8",
 );
 const outputs = [
+  ...await Promise.all(["decode-theme-image.mjs", "image-decoder.wasm", "image-decoder-LICENSE.txt"].map(async (name) => ({
+    content: await fs.readFile(path.join(projectRoot, "runtime", name)),
+    paths: ["macos", "windows", "linux"].map((platform) => `${platform}/assets/${name}`),
+  }))),
+  {
+    content: await fs.readFile(path.join(projectRoot, "runtime", "cdp-browser-session.mjs"), "utf8"),
+    paths: ["macos/assets/cdp-browser-session.mjs", "linux/assets/cdp-browser-session.mjs"],
+  },
   {
     content: await fs.readFile(path.join(projectRoot, "runtime", "theme-preferences.mjs"), "utf8"),
     paths: ["macos/assets/theme-preferences.mjs", "windows/assets/theme-preferences.mjs", "linux/assets/theme-preferences.mjs"],
@@ -192,7 +200,7 @@ const outputs = [
     ],
   },
   {
-    content: sourceThemePackageValidator,
+    content: sourceThemePackageValidator.replace('from "./image-metadata.mjs"', 'from "../scripts/image-metadata.mjs"'),
     paths: [
       "macos/assets/theme-package-validator.mjs",
       "windows/assets/theme-package-validator.mjs",
@@ -221,7 +229,7 @@ const outputs = [
   },
   {
     content: sourceImageMetadata,
-    paths: ["macos/scripts/image-metadata.mjs"],
+    paths: ["macos/scripts/image-metadata.mjs", "linux/scripts/image-metadata.mjs"],
   },
   {
     content: compileWindowsImageMetadata(sourceImageMetadata),
@@ -234,8 +242,8 @@ for (const output of outputs) {
   for (const relativePath of output.paths) {
     const outputPath = path.join(projectRoot, relativePath);
     if (checkOnly) {
-      const current = await fs.readFile(outputPath, "utf8").catch(() => null);
-      if (current !== output.content) {
+      const current = await fs.readFile(outputPath).catch(() => null);
+      if (!current?.equals(Buffer.from(output.content))) {
         console.error(`out-of-date=${relativePath}`);
         mismatches += 1;
       }

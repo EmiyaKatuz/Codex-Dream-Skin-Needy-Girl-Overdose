@@ -27,6 +27,7 @@ MENU_SHELL_FILES=(
   install-menubar-macos.sh
 )
 MENU_HELPER_FILES=(
+  read-state-macos.pl
   check-image-dimensions.mjs
   image-metadata.mjs
   write-theme.mjs

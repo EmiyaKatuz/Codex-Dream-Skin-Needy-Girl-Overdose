@@ -31,6 +31,7 @@ function composed(label, extra = {}) {
   });
 }
 const context = (previous) => vm.createContext({
+  Image: class { async decode() {} },
   window: previous ? { [registryKey]: previous } : {}, events: [], captured: [],
 });
 
@@ -105,6 +106,14 @@ test("a typed image decode failure preserves the old skin and rejects the replac
   await assert.rejects(vm.runInContext(composed("bad image", { artDataUrl: "data:image/png;base64,invalid" }), page),
     { code: "DREAM_SKIN_IMAGE_DECODE_FAILED" });
   assert.deepEqual(page.events, ["old skin remains"]);
+});
+
+test("first installation preserves the renderer when its image decoder rejects the bytes", async () => {
+  const page = context();
+  page.Image = class { async decode() { throw new Error("undecodable"); } };
+  await assert.rejects(vm.runInContext(composed("first", { artDataUrl: "data:image/png;base64,invalid" }), page),
+    { code: "DREAM_SKIN_IMAGE_DECODE_FAILED" });
+  assert.deepEqual(page.events, []);
 });
 
 test("configuration dollar sequences are inserted as literal JSON", async () => {

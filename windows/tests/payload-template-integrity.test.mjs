@@ -339,7 +339,7 @@ test("helper runtime and manifest changes invalidate the real Windows payload re
       }
       for (const name of ["selectors.json", "dream-skin.css", "renderer-inject.js",
         "internet-angel-extension.css", "internet-angel-extension.js", "internet-angel-acrylic.css",
-        "theme-package-validator.mjs", "safe-css-validator.mjs", "theme-preferences.mjs",
+        "decode-theme-image.mjs", "image-decoder.wasm", "theme-package-validator.mjs", "safe-css-validator.mjs", "theme-preferences.mjs",
         "motion-payload.mjs", "motion-settings.mjs", "theme-motion.js", "theme-motion.css"]) {
         await fs.copyFile(path.join(assetsDir, name), path.join(variantRoot, "assets", name));
       }

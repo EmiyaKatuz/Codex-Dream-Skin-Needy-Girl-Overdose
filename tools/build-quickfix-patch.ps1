@@ -48,7 +48,8 @@ try {
     'injector.mjs',
     'patch-dream-skin.ps1',
     'start-dream-skin.ps1',
-    'theme-windows.ps1'
+    'theme-windows.ps1',
+    'ManagedThemeDirectory.cs'
   )) {
     Copy-Item -LiteralPath (Join-Path $windowsRoot "scripts\$scriptName") `
       -Destination (Join-Path $packageRoot "scripts\$scriptName") -Force

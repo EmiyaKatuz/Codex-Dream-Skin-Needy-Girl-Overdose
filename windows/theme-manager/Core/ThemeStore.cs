@@ -158,6 +158,33 @@ public sealed class ThemeStore(string root)
         if (active != null && SameThemeId(active.Id, current.Id)) throw new StoreException("activeTheme");
     }
 
+    public void Recycle(SavedTheme selected, Action<string> recycle)
+    {
+        using var library = DreamSkin.Security.ManagedThemeDirectory.Pin(SavedRoot, false);
+        // Validate the namespace before creating a staging directory.
+        ValidateDeletion(selected);
+        string quarantine = Path.Combine(SavedRoot, ".theme-trash-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(quarantine);
+        try
+        {
+            using var staging = DreamSkin.Security.ManagedThemeDirectory.Pin(quarantine, false);
+            string staged = Path.Combine(quarantine, Path.GetFileName(selected.Directory));
+            DreamSkin.Security.ManagedThemeDirectory.Move(selected.Directory, staged, () => ValidateDeletion(selected));
+            try { recycle(staged); }
+            catch
+            {
+                if (Directory.Exists(staged))
+                    DreamSkin.Security.ManagedThemeDirectory.Move(staged, selected.Directory, null);
+                throw;
+            }
+        }
+        finally
+        {
+            // Preserve the selection in quarantine if restoring its name failed.
+            if (!Directory.EnumerateFileSystemEntries(quarantine).Any()) Directory.Delete(quarantine, false);
+        }
+    }
+
     public static bool SameThemeId(string first, string second)
     {
         static string Canonical(string id) => id.Equals("preset-gothic-void-crusade", StringComparison.OrdinalIgnoreCase) ? "gothic-void-crusade" : id;

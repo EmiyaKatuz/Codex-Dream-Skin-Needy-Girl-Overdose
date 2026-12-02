@@ -5,94 +5,148 @@ public enum SavedThemeDeletionError: Error {
   case invalidTheme, activeTheme, busy
 }
 
-/// Shares the existing switch lock so a theme cannot become active during deletion.
+private final class ThemeDirectory {
+  let fd: Int32
+
+  init(_ name: String, parent: Int32 = AT_FDCWD) throws {
+    fd = openat(parent, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+  }
+
+  deinit { close(fd) }
+
+  static func openRoot(_ url: URL) throws -> ThemeDirectory {
+    var directory = try ThemeDirectory("/")
+    var parts = url.standardizedFileURL.pathComponents.dropFirst()
+    // macOS exposes its system temporary folders through these two aliases.
+    if parts.first == "var" || parts.first == "tmp" {
+      directory = try ThemeDirectory("private", parent: directory.fd)
+    }
+    while let part = parts.popFirst() {
+      directory = try ThemeDirectory(part, parent: directory.fd)
+    }
+    return directory
+  }
+
+  func child(_ name: String) throws -> ThemeDirectory { try ThemeDirectory(name, parent: fd) }
+
+  func makeChild(_ name: String) throws -> ThemeDirectory {
+    guard mkdirat(fd, name, 0o700) == 0 else {
+      if errno == EEXIST { throw SavedThemeDeletionError.busy }
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    return try child(name)
+  }
+
+  func contains(_ name: String, directory: ThemeDirectory) -> Bool {
+    var entry = stat(), pinned = stat()
+    return fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 && fstat(directory.fd, &pinned) == 0
+      && entry.st_dev == pinned.st_dev && entry.st_ino == pinned.st_ino
+  }
+
+  func removeEmpty(_ name: String, directory: ThemeDirectory) {
+    if contains(name, directory: directory) { _ = unlinkat(fd, name, AT_REMOVEDIR) }
+  }
+
+  func writeNew(_ name: String, _ data: Data) throws {
+    let file = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard file >= 0 else { throw SavedThemeDeletionError.invalidTheme }
+    let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+    try handle.write(contentsOf: data)
+  }
+
+  func readObject(_ name: String, limit: Int = 1_048_576, optional: Bool = false) throws -> [String: Any]? {
+    let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    if optional && file < 0 && errno == ENOENT { return nil }
+    guard file >= 0 else { throw SavedThemeDeletionError.invalidTheme }
+    let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+    var info = stat()
+    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit else {
+      throw SavedThemeDeletionError.invalidTheme
+    }
+    let data = try handle.read(upToCount: limit + 1) ?? Data()
+    guard data.count <= limit, let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw SavedThemeDeletionError.invalidTheme
+    }
+    return object
+  }
+
+  // Cocoa's Trash API takes a URL. The volume/file-ID path addresses the
+  // pinned directory even when its ancestors are renamed.
+  func url() throws -> URL {
+    var info = stat(), resolved = stat()
+    guard fstat(fd, &info) == 0 else { throw SavedThemeDeletionError.invalidTheme }
+    let url = URL(fileURLWithPath: "/.vol/\(UInt32(bitPattern: info.st_dev))/\(info.st_ino)", isDirectory: true)
+    guard stat(url.path, &resolved) == 0, info.st_dev == resolved.st_dev, info.st_ino == resolved.st_ino else {
+      throw SavedThemeDeletionError.invalidTheme
+    }
+    return url
+  }
+}
+
 public enum SavedThemeDeletion {
-  public static func moveToTrash(
-    id: String,
-    stateRoot: URL,
-    recycle: (URL) throws -> Void
-  ) throws {
-    let fm = FileManager.default
+  public static func moveToTrash(id: String, stateRoot: URL, recycle: (URL) throws -> Void) throws {
     guard id.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"#, options: .regularExpression) != nil else {
       throw SavedThemeDeletionError.invalidTheme
     }
-    let rootValues = try stateRoot.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-    guard rootValues.isDirectory == true, rootValues.isSymbolicLink != true else {
-      throw SavedThemeDeletionError.invalidTheme
+    let root = try ThemeDirectory.openRoot(stateRoot)
+    let lock = try root.makeChild(".theme-switch.lock")
+    defer {
+      _ = unlinkat(lock.fd, "owner", 0)
+      _ = unlinkat(lock.fd, "token", 0)
+      root.removeEmpty(".theme-switch.lock", directory: lock)
     }
-    let lock = stateRoot.appendingPathComponent(".theme-switch.lock", isDirectory: true)
-    guard mkdir(lock.path, 0o700) == 0 else { throw SavedThemeDeletionError.busy }
-    defer { try? fm.removeItem(at: lock) }
-    try Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8)
-      .write(to: lock.appendingPathComponent("owner"))
-    try Data(UUID().uuidString.utf8).write(to: lock.appendingPathComponent("token"))
-
-    let library = stateRoot.appendingPathComponent("themes", isDirectory: true)
-    let candidate = library.appendingPathComponent(id, isDirectory: true)
-    for directory in [stateRoot, library, candidate] {
-      let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-      guard values.isDirectory == true, values.isSymbolicLink != true else {
-        throw SavedThemeDeletionError.invalidTheme
-      }
+    try lock.writeNew("owner", Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8))
+    try lock.writeNew("token", Data(UUID().uuidString.utf8))
+    let library = try root.child("themes")
+    let importLock = try library.makeChild(".theme-import.lock")
+    defer {
+      _ = unlinkat(importLock.fd, "owner.json", 0)
+      library.removeEmpty(".theme-import.lock", directory: importLock)
     }
-    let importLock = library.appendingPathComponent(".theme-import.lock", isDirectory: true)
-    guard mkdir(importLock.path, 0o700) == 0 else { throw SavedThemeDeletionError.busy }
-    defer { try? fm.removeItem(at: importLock) }
     let owner: [String: Any] = [
       "pid": ProcessInfo.processInfo.processIdentifier,
       "token": UUID().uuidString.lowercased(),
       "createdAt": ISO8601DateFormatter().string(from: Date())
     ]
-    try JSONSerialization.data(withJSONObject: owner)
-      .write(to: importLock.appendingPathComponent("owner.json"))
-    // A pending import may restore its previous directory on the next launch.
-    guard try !fm.contentsOfDirectory(atPath: library.path).contains(where: {
-      $0.hasPrefix(".theme-replace-")
-    }) else { throw SavedThemeDeletionError.busy }
-    guard candidate.resolvingSymlinksInPath().deletingLastPathComponent()
-      == library.resolvingSymlinksInPath() else { throw SavedThemeDeletionError.invalidTheme }
-    let selected = try readObject(candidate.appendingPathComponent("theme.json"))
-    guard let selectedID = selected["id"] as? String, !selectedID.isEmpty else {
+    try importLock.writeNew("owner.json", JSONSerialization.data(withJSONObject: owner))
+    guard try !FileManager.default.contentsOfDirectory(atPath: library.url().path)
+      .contains(where: { $0.hasPrefix(".theme-replace-") }) else { throw SavedThemeDeletionError.busy }
+
+    let candidate = try library.child(id)
+    guard let selectedID = try candidate.readObject("theme.json")?["id"] as? String, !selectedID.isEmpty else {
       throw SavedThemeDeletionError.invalidTheme
     }
-    let activeURL = stateRoot.appendingPathComponent("theme/theme.json")
-    if fm.fileExists(atPath: activeURL.path) {
-      let active = try readObject(activeURL)
-      guard let activeID = active["id"] as? String, !activeID.isEmpty else {
-        throw SavedThemeDeletionError.invalidTheme
-      }
-      if matches(activeID, id) || matches(activeID, selectedID) {
-        throw SavedThemeDeletionError.activeTheme
-      }
+    let active: ThemeDirectory?
+    do { active = try root.child("theme") }
+    catch let error as POSIXError where error.code == .ENOENT { active = nil }
+    if let object = try active?.readObject("theme.json", optional: true) {
+      guard let activeID = object["id"] as? String, !activeID.isEmpty else { throw SavedThemeDeletionError.invalidTheme }
+      if matches(activeID, id) || matches(activeID, selectedID) { throw SavedThemeDeletionError.activeTheme }
     }
-    // The selected source can differ from the JSON ID after an import collision.
-    let stateURL = stateRoot.appendingPathComponent("state.json")
-    if fm.fileExists(atPath: stateURL.path),
-       let stateID = try readObject(stateURL)["themeId"] as? String,
-       matches(stateID, id) || matches(stateID, selectedID) {
-      throw SavedThemeDeletionError.activeTheme
+    if let stateID = try root.readObject("state.json", limit: 65_536, optional: true)?["themeId"] as? String,
+       matches(stateID, id) || matches(stateID, selectedID) { throw SavedThemeDeletionError.activeTheme }
+
+    // Isolate the exact selection before the path-based system Trash call.
+    // A collision during rollback preserves both directories for recovery.
+    let stagingName = ".theme-trash-" + UUID().uuidString
+    let quarantine = try library.makeChild(stagingName)
+    defer { library.removeEmpty(stagingName, directory: quarantine) }
+    guard renameatx_np(library.fd, id, quarantine.fd, id, UInt32(RENAME_EXCL)) == 0 else {
+      throw SavedThemeDeletionError.invalidTheme
     }
-    try recycle(candidate)
+    do {
+      guard quarantine.contains(id, directory: candidate) else { throw SavedThemeDeletionError.invalidTheme }
+      try recycle(quarantine.url().appendingPathComponent(id, isDirectory: true))
+    } catch {
+      _ = renameatx_np(quarantine.fd, id, library.fd, id, UInt32(RENAME_EXCL))
+      throw error
+    }
   }
 
   private static func matches(_ left: String, _ right: String) -> Bool {
     let aliases = ["preset-gothic-void-crusade", "gothic-void-crusade"]
     let a = left.lowercased(), b = right.lowercased()
     return a == b || (aliases.contains(a) && aliases.contains(b))
-  }
-
-  private static func readObject(_ url: URL) throws -> [String: Any] {
-    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-    guard values.isRegularFile == true, values.isSymbolicLink != true else {
-      throw SavedThemeDeletionError.invalidTheme
-    }
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
-    let data = try handle.read(upToCount: 1_048_577) ?? Data()
-    guard data.count <= 1_048_576,
-          let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw SavedThemeDeletionError.invalidTheme
-    }
-    return object
   }
 }

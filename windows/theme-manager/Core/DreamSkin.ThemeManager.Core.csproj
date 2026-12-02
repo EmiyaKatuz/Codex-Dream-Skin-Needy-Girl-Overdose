@@ -5,4 +5,5 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <ItemGroup><Compile Include="../../scripts/ManagedThemeDirectory.cs" Link="ManagedThemeDirectory.cs" /></ItemGroup>
 </Project>

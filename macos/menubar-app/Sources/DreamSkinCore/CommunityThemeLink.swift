@@ -70,9 +70,29 @@ public struct CommunityThemeMetadata: Decodable, Equatable {
   public let license: String
   public let packageSha256: String
   public let packageBytes: Int64
+  public let approved: Bool
   public let applyCompatible: Bool
 
-  public func validated(expectedVersionID: String) throws -> CommunityThemeMetadata {
+  // Both JSON decoders collapse duplicate keys. Count the ten scalar members on the
+  // wire first; decoding then requires each distinct, case-sensitive key and its type.
+  private static let wireFormat: NSRegularExpression = {
+    let space = #"[ \t\r\n]*"#
+    let string = #""(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*""#
+    let scalar = "(?:\(string)|true|false|0|[1-9][0-9]*)"
+    let member = "\(string)\(space):\(space)\(scalar)"
+    let pattern = #"\A\#(space)\{\#(space)\#(member)(?:\#(space),\#(space)\#(member)){9}\#(space)\}\#(space)\z"#
+    return try! NSRegularExpression(pattern: pattern)
+  }()
+
+  public static func parse(_ data: Data, expectedVersionID: String) throws -> CommunityThemeMetadata {
+    guard data.count <= 64 * 1024, let json = String(data: data, encoding: .utf8),
+          wireFormat.firstMatch(in: json, range: NSRange(json.startIndex..., in: json)) != nil else {
+      throw CommunityThemeContractError.invalidMetadata
+    }
+    return try JSONDecoder().decode(Self.self, from: data).validated(expectedVersionID: expectedVersionID)
+  }
+
+  private func validated(expectedVersionID: String) throws -> CommunityThemeMetadata {
     guard CommunityThemeContract.isVersionID(expectedVersionID), id == expectedVersionID else {
       throw CommunityThemeContractError.metadataMismatch
     }
@@ -89,6 +109,7 @@ public struct CommunityThemeMetadata: Decodable, Equatable {
           packageBytes <= CommunityThemeContract.maximumPackageBytes else {
       throw CommunityThemeContractError.invalidPackageIdentity
     }
+    guard approved else { throw CommunityThemeContractError.unapprovedPackage }
     guard applyCompatible else {
       throw CommunityThemeContractError.incompatiblePackage
     }
@@ -101,6 +122,7 @@ public enum CommunityThemeContractError: LocalizedError, Equatable {
   case metadataMismatch
   case invalidMetadata
   case invalidPackageIdentity
+  case unapprovedPackage
   case incompatiblePackage
 
   public var errorDescription: String? {
@@ -113,6 +135,8 @@ public enum CommunityThemeContractError: LocalizedError, Equatable {
       return "主题元数据不符合客户端安全规则。"
     case .invalidPackageIdentity:
       return "主题包大小或 SHA-256 标识无效。"
+    case .unapprovedPackage:
+      return "这个主题版本尚未通过审核。"
     case .incompatiblePackage:
       return "这个已审核主题是旧格式，只能在线预览或下载，不能一键换肤。"
     }

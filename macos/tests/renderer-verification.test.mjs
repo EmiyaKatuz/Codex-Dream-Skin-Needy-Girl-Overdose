@@ -136,6 +136,7 @@ function makeDomFixture({
   };
   const window = {
     __CODEX_DREAM_SKIN_STATE__: {
+      imageDecoded: true,
       version: SKIN_VERSION,
       themeId,
       revision: "fixture-revision",

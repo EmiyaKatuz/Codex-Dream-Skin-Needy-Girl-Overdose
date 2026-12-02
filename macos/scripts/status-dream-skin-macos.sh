@@ -5,7 +5,7 @@
 set +e
 set -u
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 . "$SCRIPT_DIR/localization-macos.sh"
 
 SHORT="false"
@@ -96,8 +96,7 @@ if /usr/bin/pgrep -x ChatGPT >/dev/null 2>&1 || /usr/bin/pgrep -x Codex >/dev/nu
   CODEX_RUNNING="true"
 fi
 
-if [ -f "$STATE_PATH" ]; then
-  STATE_SNAPSHOT="$(/bin/cat "$STATE_PATH" 2>/dev/null)"
+if STATE_SNAPSHOT="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$STATE_PATH" state 2>/dev/null)"; then
   saved_port="$(read_json_text_field "$STATE_SNAPSHOT" port)"
   [ -n "${saved_port:-}" ] && PORT="$saved_port"
   SESSION="$(read_json_text_field "$STATE_SNAPSHOT" session)"
@@ -127,10 +126,11 @@ if [ -f "$STATE_PATH" ]; then
       *) SESSION="unknown" ;;
     esac
   fi
+elif [ -e "$STATE_PATH" ] || [ -L "$STATE_PATH" ]; then
+  SESSION="unknown"
 fi
 
-if [ -f "$THEME_DIR/theme.json" ]; then
-  THEME_SNAPSHOT="$(/bin/cat "$THEME_DIR/theme.json" 2>/dev/null)"
+if THEME_SNAPSHOT="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$THEME_DIR/theme.json" text 2>/dev/null)"; then
   THEME_ID="$(read_json_text_field "$THEME_SNAPSHOT" id)"
   THEME_NAME="$(read_json_text_field "$THEME_SNAPSHOT" name)"
   [ -n "$THEME_NAME" ] || THEME_NAME="$THEME_ID"
@@ -138,8 +138,7 @@ fi
 [ -n "$APPLIED_THEME_ID" ] || { [ "$SESSION" = "active" ] && APPLIED_THEME_ID="$THEME_ID"; }
 [ -n "$APPLIED_THEME_NAME" ] || { [ "$SESSION" = "active" ] && APPLIED_THEME_NAME="$THEME_NAME"; }
 
-if [ -f "$OPERATION_STATE_PATH" ]; then
-  OPERATION_SNAPSHOT="$(/bin/cat "$OPERATION_STATE_PATH" 2>/dev/null)"
+if OPERATION_SNAPSHOT="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$OPERATION_STATE_PATH" text 2>/dev/null)"; then
   operation_status="$(read_plist_snapshot_field "$OPERATION_SNAPSHOT" status)"
   operation_message="$(read_plist_snapshot_field "$OPERATION_SNAPSHOT" message)"
   operation_updated_at="$(read_plist_snapshot_field "$OPERATION_SNAPSHOT" updatedAt)"

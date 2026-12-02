@@ -29,7 +29,7 @@ $journalPersistenceIndex = $themeStoreSource.IndexOf(
   [System.StringComparison]::Ordinal
 )
 $firstCanonicalMoveIndex = $themeStoreSource.IndexOf(
-  '[System.IO.Directory]::Move($destination, $backup)',
+  '[DreamSkin.Security.ManagedThemeDirectory]::Move($destination, $backup, $null)',
   [System.StringComparison]::Ordinal
 )
 $commitMarkerIndex = $themeStoreSource.IndexOf(

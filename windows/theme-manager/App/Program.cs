@@ -157,8 +157,7 @@ internal sealed class ManagerForm : Form
             var prompt = Copy($"Move “{row.Theme.Name}” to the Recycle Bin?\n\nYou can restore it from the Recycle Bin. Your source ZIP is kept.", $"将“{row.Theme.Name}”移到回收站？\n\n可从回收站恢复，原始 ZIP 文件会保留。");
             if (MessageBox.Show(this, prompt, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             using var lease = new OperationLease();
-            store.ValidateDeletion(row.Theme);
-            RecycleBin.MoveDirectory(row.Theme.Directory, Handle);
+            store.Recycle(row.Theme, path => RecycleBin.MoveDirectory(path, Handle));
             RefreshStore();
         }
         catch (Exception ex) { RefreshStore(); ShowError(ex); }

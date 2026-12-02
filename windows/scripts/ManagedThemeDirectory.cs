@@ -1,0 +1,245 @@
+#if NET8_0_OR_GREATER
+#nullable disable
+#endif
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace DreamSkin.Security
+{
+    // Keep each directory component open without write/delete sharing. A
+    // pathname below these handles cannot be redirected by a rename or a
+    // reparse-point update while the operation is in progress.
+    public sealed class ManagedThemeDirectory : IDisposable
+    {
+        private const uint ReadAttributes = 0x80, Delete = 0x10000;
+        private const uint OpenReparsePoint = 0x200000, BackupSemantics = 0x02000000;
+        private readonly List<SafeFileHandle> held = new List<SafeFileHandle>();
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HandleInfo
+        {
+            public FileAttributes Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string name, uint access, FileShare share,
+            IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out HandleInfo information);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, IntPtr data, uint length);
+
+        private static string Extended(string path)
+        {
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+            return path.StartsWith(@"\\", StringComparison.Ordinal)
+                ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
+        }
+
+        private static SafeFileHandle Open(string path, bool deletable, out HandleInfo info, uint extraAccess = 0)
+        {
+            var handle = CreateFile(Extended(path), extraAccess | ReadAttributes | (deletable ? Delete : 0),
+                FileShare.Read, IntPtr.Zero, 3, BackupSemantics | OpenReparsePoint, IntPtr.Zero);
+            try
+            {
+                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Managed theme path contains a reparse point.");
+                return handle;
+            }
+            catch { handle.Dispose(); throw; }
+        }
+
+        public static byte[] ReadBoundedFile(string path, int maximumBytes)
+        {
+            string full = Path.GetFullPath(path);
+            try
+            {
+                using (Pin(Path.GetDirectoryName(full), false))
+                {
+                    HandleInfo info;
+                    const uint genericRead = 0x80000000;
+                    using (var handle = Open(full, false, out info, genericRead))
+                    {
+                        if ((info.Attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0 ||
+                            info.Links != 1 || info.SizeHigh != 0 || info.SizeLow == 0 || info.SizeLow > maximumBytes)
+                            throw new IOException("Invalid runtime state file.");
+                        using (var stream = new FileStream(handle, FileAccess.Read))
+                        {
+                            var bytes = new byte[info.SizeLow];
+                            int offset = 0;
+                            while (offset < bytes.Length)
+                            {
+                                int count = stream.Read(bytes, offset, bytes.Length - offset);
+                                if (count == 0) throw new EndOfStreamException();
+                                offset += count;
+                            }
+                            if (stream.ReadByte() != -1) throw new IOException("Runtime state changed during read.");
+                            return bytes;
+                        }
+                    }
+                }
+            }
+            catch (Win32Exception error)
+            {
+                if (error.NativeErrorCode == 2 || error.NativeErrorCode == 3) return null;
+                throw;
+            }
+        }
+
+        public static ManagedThemeDirectory Pin(string path, bool create)
+        {
+            var lease = new ManagedThemeDirectory();
+            try
+            {
+                var chain = new Stack<DirectoryInfo>();
+                for (var dir = new DirectoryInfo(Path.GetFullPath(path)); dir != null; dir = dir.Parent)
+                    chain.Push(dir);
+                while (chain.Count != 0)
+                {
+                    string component = chain.Pop().FullName;
+                    if (create && !Directory.Exists(component)) Directory.CreateDirectory(component);
+                    HandleInfo info;
+                    var handle = Open(component, false, out info);
+                    lease.held.Add(handle);
+                    if ((info.Attributes & FileAttributes.Directory) == 0) throw new IOException("Expected a directory.");
+                }
+                return lease;
+            }
+            catch { lease.Dispose(); throw; }
+        }
+
+        public static void RemoveTree(string path)
+        {
+            var full = Path.GetFullPath(path);
+            using (Pin(Path.GetDirectoryName(full), false))
+                RemoveEntry(full, true, 0);
+        }
+
+        private static void RemoveEntry(string path, bool requireDirectory, int depth)
+        {
+            HandleInfo info;
+            using (var handle = Open(path, true, out info))
+            {
+                if ((info.Attributes & FileAttributes.Directory) != 0)
+                {
+                    if (depth > 128) throw new IOException("Theme cleanup exceeds the directory nesting limit.");
+                    foreach (var child in Directory.GetFileSystemEntries(Extended(path)))
+                        RemoveEntry(child, false, depth + 1);
+                }
+                else if (requireDirectory) throw new IOException("Expected a managed directory.");
+                MarkForDeletion(handle);
+            }
+        }
+
+        private static void MarkForDeletion(SafeFileHandle handle)
+        {
+            var data = Marshal.AllocHGlobal(1);
+            try
+            {
+                Marshal.WriteByte(data, 1);
+                if (!SetFileInformationByHandle(handle, 4, data, 1))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            finally { Marshal.FreeHGlobal(data); }
+        }
+
+        public static void RemoveFile(string path)
+        {
+            var full = Path.GetFullPath(path);
+            using (Pin(Path.GetDirectoryName(full), false))
+            {
+                try
+                {
+                    HandleInfo info;
+                    using (var handle = Open(full, true, out info))
+                    {
+                        if ((info.Attributes & FileAttributes.Directory) != 0) throw new IOException("Expected a file.");
+                        MarkForDeletion(handle);
+                    }
+                }
+                catch (Win32Exception e) { if (e.NativeErrorCode != 2) throw; }
+            }
+        }
+
+        public static void WriteAtomic(string destination, byte[] bytes)
+        {
+            string full = Path.GetFullPath(destination);
+            string parent = Path.GetDirectoryName(full);
+            using (Pin(parent, false))
+            {
+                string temporary = Path.Combine(parent, ".theme-write-" + Guid.NewGuid().ToString("N"));
+                const uint genericWrite = 0x40000000;
+                using (var handle = CreateFile(Extended(temporary), genericWrite | Delete, FileShare.None,
+                    IntPtr.Zero, 1, OpenReparsePoint, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    using (var stream = new FileStream(handle, FileAccess.Write))
+                    {
+                        try
+                        {
+                            stream.Write(bytes, 0, bytes.Length);
+                            stream.Flush(true);
+                            RenameHandle(handle, full, true);
+                        }
+                        catch { MarkForDeletion(handle); throw; }
+                    }
+                }
+            }
+        }
+
+        // Rename the opened object itself, including the selection that was
+        // validated before handoff to the system Recycle Bin.
+        public static void Move(string source, string destination, Action validate)
+        {
+            var from = Path.GetFullPath(source);
+            var to = Path.GetFullPath(destination);
+            using (Pin(Path.GetDirectoryName(from), false))
+            using (Pin(Path.GetDirectoryName(to), false))
+            {
+                HandleInfo info;
+                using (var handle = Open(from, true, out info))
+                {
+                    if ((info.Attributes & FileAttributes.Directory) == 0) throw new IOException("Expected a directory.");
+                    if (validate != null) validate();
+                    RenameHandle(handle, to, false);
+                }
+            }
+        }
+
+        private static void RenameHandle(SafeFileHandle handle, string destination, bool replace)
+        {
+            int rootOffset = IntPtr.Size;
+            int lengthOffset = rootOffset + IntPtr.Size;
+            int nameOffset = lengthOffset + sizeof(int);
+            byte[] name = System.Text.Encoding.Unicode.GetBytes(destination);
+            int length = nameOffset + name.Length;
+            var data = Marshal.AllocHGlobal(length);
+            try
+            {
+                for (int i = 0; i < nameOffset; i++) Marshal.WriteByte(data, i, 0);
+                Marshal.WriteByte(data, replace ? (byte)1 : (byte)0);
+                Marshal.WriteInt32(data, lengthOffset, name.Length);
+                Marshal.Copy(name, 0, IntPtr.Add(data, nameOffset), name.Length);
+                if (!SetFileInformationByHandle(handle, 3, data, (uint)length))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            finally { Marshal.FreeHGlobal(data); }
+        }
+
+        public void Dispose()
+        {
+            for (int i = held.Count - 1; i >= 0; --i) held[i].Dispose();
+            held.Clear();
+        }
+    }
+}

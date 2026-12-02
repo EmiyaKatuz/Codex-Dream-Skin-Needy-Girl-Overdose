@@ -60,7 +60,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     "assets/internet-angel-extension.js",
     "assets/motion-payload.mjs",
     "assets/motion-settings.mjs",
+    "assets/cdp-browser-session.mjs",
     "assets/css-predicate-cache.mjs",
+    "assets/decode-theme-image.mjs",
+    "assets/image-decoder.wasm",
     "assets/dream-reference.jpg",
     "assets/renderer-inject.js",
     "assets/retired-theme-catalog.json",
@@ -93,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     "scripts/migrate-retired-themes-macos.sh",
     "scripts/pause-dream-skin-macos.sh",
     "scripts/publish-theme-import.mjs",
+    "scripts/read-state-macos.pl",
     "scripts/recover-theme-imports-macos.sh",
     "scripts/restore-dream-skin-macos.sh",
     "scripts/snapshot-active-theme-macos.sh",
@@ -478,7 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
   private func refreshMotionSettings() {
     guard !motionSettingsRequestInFlight, !skinOperationIsBusy,
-          let script = installedScript(named: "motion-settings-macos.sh") else { return }
+          let script = bundledScript(named: "motion-settings-macos.sh") else { return }
     motionSettingsRequestInFlight = true
     rebuildMenu()
     ScriptRunner.run(script: script, arguments: ["--get"]) { [weak self] result in
@@ -511,7 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
   private func saveMotionSettings(arguments: [String]) {
     guard !skinOperationIsBusy, !motionSettingsRequestInFlight, motionSettingsAvailable,
-          let script = installedScript(named: "motion-settings-macos.sh") else { return }
+          let script = bundledScript(named: "motion-settings-macos.sh") else { return }
     motionSettingsRequestInFlight = true
     operationInFlight = true
     rebuildMenu()
@@ -874,7 +878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
   private func refreshStatus() {
     guard !statusRefreshRunning,
-          let script = installedScript(named: "status-dream-skin-macos.sh") else {
+          let script = bundledScript(named: "status-dream-skin-macos.sh") else {
       return
     }
     statusRefreshRunning = true
@@ -891,11 +895,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
   }
 
   @objc private func applySkin() {
-    runInstalledScript(named: "apply-from-menubar-macos.sh", operation: copy.text(.apply))
+    runBundledScript(named: "apply-from-menubar-macos.sh", operation: copy.text(.apply))
   }
 
   @objc private func pauseSkin() {
-    runInstalledScript(named: "pause-dream-skin-macos.sh", operation: copy.text(.pause))
+    runBundledScript(named: "pause-dream-skin-macos.sh", operation: copy.text(.pause))
   }
 
   @objc private func reinstallEngine() {
@@ -913,7 +917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     panel.allowedContentTypes = [.png, .jpeg, .webP, .heic, .tiff]
     activateForUserInteraction()
     guard panel.runModal() == .OK, let imageURL = panel.url else { return }
-    runInstalledScript(
+    runBundledScript(
       named: "load-image-theme-macos.sh",
       arguments: ["--file", imageURL.path],
       operation: copy.text(.changeBackground).replacingOccurrences(of: "…", with: "")
@@ -951,7 +955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
       showError(title: copy.text(.invalidLinkTitle), message: copy.text(.invalidThemeMessage))
       return
     }
-    guard let statusScript = installedScript(named: "status-dream-skin-macos.sh") else {
+    guard let statusScript = bundledScript(named: "status-dream-skin-macos.sh") else {
       showError(title: copy.text(.missingEngineTitle), message: copy.text(.missingEngineCommunityMessage))
       return
     }
@@ -999,8 +1003,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
           return
         }
         do {
-          let decoded = try JSONDecoder().decode(CommunityThemeMetadata.self, from: payload.body)
-          let metadata = try decoded.validated(expectedVersionID: versionID)
+          let metadata = try CommunityThemeMetadata.parse(payload.body, expectedVersionID: versionID)
           self.confirmCommunityThemeApply(metadata)
         } catch {
           self.finishThemeOperation()
@@ -1158,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     applyAfterImport: Bool = false,
     communityMetadata: CommunityThemeMetadata? = nil
   ) {
-    guard let script = installedScript(named: "import-theme-zip-macos.sh") else {
+    guard let script = bundledScript(named: "import-theme-zip-macos.sh") else {
       finishThemeOperation(cleanupRoot: cleanupRoot)
       showError(title: copy.text(.missingEngineTitle), message: copy.text(.missingEngineImportMessage))
       return
@@ -1274,7 +1277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
           ) != nil,
           let cleanupRoot,
           !communityBaselineThemeID.isEmpty,
-          let transactionScript = installedScript(named: "apply-community-theme-macos.sh") else {
+          let transactionScript = bundledScript(named: "apply-community-theme-macos.sh") else {
       finishThemeOperation(cleanupRoot: cleanupRoot)
       showError(
         title: copy.text(.importedApplyTitle),
@@ -1403,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
       showError(title: copy.text(.invalidThemeTitle), message: copy.text(.invalidThemeMessage))
       return
     }
-    runInstalledScript(
+    runBundledScript(
       named: "switch-theme-macos.sh",
       arguments: ["--id", id],
       operation: copy.resolvedLanguage == .chinese ? "切换主题" : "Switch theme"
@@ -1452,17 +1455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
   @objc private func checkForUpdates() {
     guard !operationInFlight, !updateCheckInFlight else { return }
-    // Bundled first, unlike every other script. check-update reads its own
-    // $ROOT/VERSION to report "the version you are running", and the deployed
-    // engine's VERSION is not that: the engine is installed asynchronously
-    // after launch and the install refuses outright while Codex is open
-    // ("Close Codex before installation so config.toml cannot be rewritten").
-    // Whenever that refusal sticks, the app is already the new version while
-    // the engine is still the old one, so the installed script reports the old
-    // number as current and the client announces an update to the very version
-    // it is running. The app bundle is the only source that cannot be stale.
-    guard let script = bundledScript(named: "check-update-macos.sh")
-      ?? installedScript(named: "check-update-macos.sh") else {
+    guard let script = bundledScript(named: "check-update-macos.sh") else {
       showError(title: copy.text(.updateMissingTitle), message: copy.text(.updateMissingMessage))
       return
     }
@@ -1512,10 +1505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
   /// version is seen so a user who dismisses it isn't renotified every day.
   private func performBackgroundUpdateCheck() {
     guard !operationInFlight, !updateCheckInFlight,
-          // Bundled first for the same reason as the manual check above: a
-          // stale deployed engine must not make the app notify about itself.
-          let script = bundledScript(named: "check-update-macos.sh")
-            ?? installedScript(named: "check-update-macos.sh") else { return }
+          let script = bundledScript(named: "check-update-macos.sh") else { return }
     updateCheckInFlight = true
     ScriptRunner.run(script: script, arguments: ["--json"]) { [weak self] result in
       guard let self else { return }
@@ -1628,9 +1618,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     activateForUserInteraction()
     guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-    let script = installedScript(named: "restore-dream-skin-macos.sh")
-      ?? bundledScript(named: "restore-dream-skin-macos.sh")
-    guard let script else {
+    guard let script = bundledScript(named: "restore-dream-skin-macos.sh") else {
       showError(
         title: copy.resolvedLanguage == .chinese ? "无法恢复" : "Could not restore",
         message: copy.resolvedLanguage == .chinese
@@ -1691,13 +1679,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     NSApp.terminate(nil)
   }
 
-  private func runInstalledScript(
+  private func runBundledScript(
     named name: String,
     arguments: [String] = [],
     operation: String
   ) {
     guard !operationInFlight else { return }
-    guard let script = installedScript(named: name) else {
+    guard let script = bundledScript(named: name) else {
       showError(title: copy.text(.missingEngineTitle), message: copy.text(.missingEngineRetryMessage))
       return
     }
@@ -1787,7 +1775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
       completion?(false)
       return
     }
-    guard let script = installedScript(named: "recover-theme-imports-macos.sh") else {
+    guard let script = bundledScript(named: "recover-theme-imports-macos.sh") else {
       showError(
         title: copy.text(.recoveryMissingTitle),
         message: copy.text(.recoveryMissingMessage)
@@ -1854,15 +1842,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     return SemanticVersion(text)
   }
 
-  private func installedScript(named name: String) -> URL? {
-    let url = installedEngineURL.appendingPathComponent("scripts/\(name)")
-    return fileManager.isExecutableFile(atPath: url.path) ? url : nil
-  }
-
-  private func bundledScript(named name: String) -> URL? {
-    guard let root = bundledEngineURL else { return nil }
-    let url = root.appendingPathComponent("scripts/\(name)")
-    return fileManager.fileExists(atPath: url.path) ? url : nil
+  private func bundledScript(named name: String) -> BundledEngineScript? {
+    BundledEngineScript(named: name)
   }
 
   private func migrateLegacySwiftBarIfNeeded() {

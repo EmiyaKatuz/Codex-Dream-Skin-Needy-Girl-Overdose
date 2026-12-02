@@ -1,3 +1,4 @@
+import { browserIdPattern, connectBrowserDiscovery } from "../assets/cdp-browser-session.mjs";
 import fs from "node:fs/promises";
 import { readThemeTransparency, themePreferencesPath } from "../assets/theme-preferences.mjs";
 import { constants as fsConstants, watch as watchFs } from "node:fs";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { Script } from "node:vm";
+import { verifyImageDecode } from "../assets/decode-theme-image.mjs";
 import { readImageMetadata } from "./image-metadata.mjs";
 import {
   buildMotionPayload, getMotionSettingsPath, readMotionPreferences, watchMotionPreferences,
@@ -57,8 +59,6 @@ const INTERNET_ANGEL_EXTENSION_THEME_IDS = new Set([
   "preset-internet-angel",
   "preset-internet-angel-default",
 ]);
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
-const CDP_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
 const MAX_ART_BYTES = 10 * 1024 * 1024;
 const MAX_SAFE_CSS_BYTES = 256 * 1024;
 const OPERATION_UI_HOST_ID = "chatgpt-dream-skin-operation";
@@ -266,7 +266,7 @@ export function assessRendererVerification(renderer, nativeWindow, expected) {
   const fallbackWindowPass = nativeWindow?.status === "unsupported";
   const windowPass = documentVisible && viewportPass
     && (nativeWindowPass || fallbackWindowPass);
-  const basePass = result.installed && result.version === expected.skinVersion
+  const basePass = result.installed && result.imageDecoded === true && result.version === expected.skinVersion
     && result.stylePresent && result.businessClassPollution === 0
     && structurePass && windowPass && !result.documentOverflow?.x;
   const payloadPass = (!expected.expectedThemeId || result.themeId === expected.expectedThemeId)
@@ -324,6 +324,7 @@ function parseArgs(argv) {
   const options = {
     port: 9341,
     mode: "watch",
+    browserId: null,
     timeoutMs: 30000,
     screenshot: null,
     reload: false,
@@ -338,6 +339,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--port") options.port = Number(argv[++i]);
+    else if (arg === "--browser-id") options.browserId = argv[++i];
     else if (arg === "--once") options.mode = "once";
     else if (arg === "--watch") options.mode = "watch";
     else if (arg === "--verify") options.mode = "verify";
@@ -379,220 +381,23 @@ function parseArgs(argv) {
       throw new Error("Finish operation requires a single-line --operation-message up to 240 characters");
     }
   }
+  if (options.mode !== "check" && (typeof options.browserId !== "string" || !browserIdPattern.test(options.browserId))) {
+    throw new Error("A valid --browser-id is required for live operations");
+  }
   return options;
 }
 
-function validatedDebuggerUrl(target, port) {
-  const url = new URL(target.webSocketDebuggerUrl);
-  const pathIsValid = /^\/devtools\/page\/[A-Za-z0-9._-]{1,200}$/.test(url.pathname);
-  if (
-    url.protocol !== "ws:" || !LOOPBACK_HOSTS.has(url.hostname) || Number(url.port) !== port
-    || url.username || url.password || url.search || url.hash || !pathIsValid
-  ) {
-    throw new Error("Rejected a CDP WebSocket URL outside the allowed loopback page endpoint shape");
-  }
-  return url.href;
+function isExpectedRendererUrl(value) {
+  return typeof value === "string" && value.startsWith("app://");
 }
 
-function validatedBrowserDebuggerUrl(value, port) {
-  const url = new URL(value);
-  const pathIsValid = /^\/devtools\/browser\/[A-Za-z0-9._-]{1,200}$/.test(url.pathname);
-  if (
-    url.protocol !== "ws:" || !LOOPBACK_HOSTS.has(url.hostname) || Number(url.port) !== port
-    || url.username || url.password || url.search || url.hash || !pathIsValid
-  ) {
-    throw new Error("Rejected a CDP WebSocket URL outside the allowed loopback browser endpoint shape");
-  }
-  return url.href;
-}
-
-function isValidCdpPageTarget(item, port) {
-  if (
-    item?.type !== "page" || !item.url?.startsWith("app://")
-    || typeof item.id !== "string" || !CDP_ID_PATTERN.test(item.id)
-    || !item.webSocketDebuggerUrl
-  ) return false;
-  try {
-    const debuggerUrl = new URL(validatedDebuggerUrl(item, port));
-    return debuggerUrl.pathname === `/devtools/page/${item.id}`;
-  } catch {
-    return false;
-  }
-}
-
-export class CdpSession {
-  constructor(target, port, { browser = false } = {}) {
-    this.target = target;
-    this.browser = browser;
-    this.ws = new WebSocket(browser
-      ? validatedBrowserDebuggerUrl(target.webSocketDebuggerUrl, port)
-      : validatedDebuggerUrl(target, port));
-    this.nextId = 1;
-    this.pending = new Map();
-    this.listeners = new Map();
-    this.closed = false;
-  }
-
-  async open() {
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        try { this.ws.close(); } catch {}
-        reject(new Error("CDP WebSocket open timed out"));
-      }, 5000);
-      this.ws.addEventListener("open", () => { clearTimeout(timeout); resolve(); }, { once: true });
-      this.ws.addEventListener("error", () => { clearTimeout(timeout); reject(new Error("CDP WebSocket open failed")); }, { once: true });
-    });
-    this.ws.addEventListener("message", (event) => this.onMessage(event));
-    this.ws.addEventListener("error", () => this.close());
-    this.ws.addEventListener("close", () => {
-      this.closed = true;
-      for (const waiter of this.pending.values()) {
-        clearTimeout(waiter.timeout);
-        waiter.reject(new Error("CDP socket closed"));
-      }
-      this.pending.clear();
-    });
-    if (!this.browser) {
-      await this.send("Runtime.enable");
-      await this.send("Page.enable");
-    }
-    return this;
-  }
-
-  onMessage(event) {
-    let message;
-    try {
-      message = JSON.parse(String(event.data));
-    } catch {
-      this.close();
-      return;
-    }
-    if (!message || typeof message !== "object") {
-      this.close();
-      return;
-    }
-    if (message.id) {
-      const waiter = this.pending.get(message.id);
-      if (!waiter) return;
-      clearTimeout(waiter.timeout);
-      this.pending.delete(message.id);
-      if (message.error) {
-        const error = new Error(`${message.error.message} (${message.error.code})`);
-        error.cdpCode = message.error.code;
-        waiter.reject(error);
-      } else waiter.resolve(message.result);
-      return;
-    }
-    for (const listener of this.listeners.get(message.method) ?? []) {
-      try { listener(message.params ?? {}); } catch (error) {
-        console.error(`[dream-skin] CDP listener failed: ${error.message}`);
-      }
-    }
-  }
-
-  on(method, listener) {
-    const listeners = this.listeners.get(method) ?? [];
-    listeners.push(listener);
-    this.listeners.set(method, listeners);
-  }
-
-  send(method, params = {}, timeoutMs = 10000) {
-    if (this.closed) return Promise.reject(new Error("CDP session is closed"));
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      const timeout = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP command timed out: ${method}`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timeout });
-      try {
-        this.ws.send(JSON.stringify({ id, method, params }));
-      } catch (error) {
-        clearTimeout(timeout);
-        this.pending.delete(id);
-        reject(error);
-      }
-    });
-  }
-
-  async evaluate(expression, timeoutMs = 10000) {
-    const result = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-      userGesture: false,
-    }, timeoutMs);
-    if (result.exceptionDetails) {
-      const detail = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text;
-      throw new Error(`Renderer evaluation failed: ${detail}`);
-    }
-    return result.result?.value;
-  }
-
-  close() {
-    for (const waiter of this.pending.values()) {
-      clearTimeout(waiter.timeout);
-      waiter.reject(new Error("CDP session closed"));
-    }
-    this.pending.clear();
-    this.listeners.clear();
-    if (!this.closed) {
-      try { this.ws.close(); } catch {}
-    }
-    this.closed = true;
-  }
-}
-
-async function listAppTargets(port) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 2000);
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
-      redirect: "error",
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const targets = await response.json();
-    if (!Array.isArray(targets)) throw new Error("CDP target list was not an array");
-    return targets.filter((item) => isValidCdpPageTarget(item, port));
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-export async function connectBrowserDiscovery(port, onTargetChange) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 2000);
-  let version;
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
-      redirect: "error",
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    version = await response.json();
-  } finally {
-    clearTimeout(timeout);
-  }
-  const session = await new CdpSession(version, port, { browser: true }).open();
-  const pageTargetIds = new Set();
-  const wakeForPage = (params) => {
-    if (params.targetInfo?.type !== "page") return;
-    pageTargetIds.add(params.targetInfo.targetId);
-    onTargetChange(params.targetInfo);
-  };
-  session.on("Target.targetCreated", wakeForPage);
-  session.on("Target.targetInfoChanged", wakeForPage);
-  session.on("Target.targetDestroyed", (params) => {
-    if (pageTargetIds.delete(params.targetId)) onTargetChange(null);
-  });
-  try {
-    await session.send("Target.setDiscoverTargets", { discover: true });
-  } catch (error) {
-    session.close();
-    throw error;
-  }
-  return session;
+async function openBrowserSession(options, onTargetChange) {
+  const verifyOwner = () => execFileAsync("/bin/bash", [
+    "-c", '. "$1"; discover_codex_app; verify_macos_app_signature quick; verified_browser_peer "$2" "$3"',
+    "verify-browser-peer", path.join(path.dirname(scriptPath), "common-macos.sh"),
+    String(options.port), String(process.pid),
+  ], { timeout: 20000 });
+  return connectBrowserDiscovery(options.port, options.browserId, onTargetChange, verifyOwner);
 }
 
 async function probeSession(session) {
@@ -644,21 +449,17 @@ async function waitForCodexProbe(session, timeoutMs = 1800) {
   return probe;
 }
 
-async function connectTarget(target, port) {
-  return new CdpSession(target, port).open();
-}
-
-async function connectCodexTargets(port, timeoutMs) {
+async function connectCodexTargets(browser, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
-  while (Date.now() < deadline) {
+  while (!browser.closed && Date.now() < deadline) {
     try {
-      const targets = await listAppTargets(port);
+      const targets = await browser.listTargets(isExpectedRendererUrl);
       const connected = [];
       for (const target of targets) {
         let session;
         try {
-          session = await connectTarget(target, port);
+          session = await browser.attach(target);
           const probe = await probeSession(session);
           if (probe?.codex) connected.push({ target, session, probe });
           else {
@@ -679,7 +480,7 @@ async function connectCodexTargets(port, timeoutMs) {
     }
     await new Promise((resolve) => setTimeout(resolve, 350));
   }
-  throw new Error(`No verified ChatGPT renderer on 127.0.0.1:${port}: ${lastError?.message ?? "timed out"}`);
+  throw new Error(`No verified ChatGPT renderer: ${lastError?.message ?? "timed out"}`);
 }
 
 function assertContainedPath(rootPath, candidatePath, label) {
@@ -918,6 +719,7 @@ export async function loadPayload(themeDir, { motionSettingsPath = getMotionSett
   if (!artMetadata) {
     throw new Error("Theme image metadata is invalid or exceeds the 16384px / 50MP safety limit");
   }
+  await verifyImageDecode(art, artMetadata);
   const artKey = createHash("sha256").update(art).digest("hex").slice(0, 20);
   theme.artMetadata = artMetadata;
   theme.artKey = artKey;
@@ -1428,6 +1230,7 @@ export async function verifySession(session, expectedThemeId = null, expectedRev
       document.getElementById('codex-dream-skin-style') === runtime.styleNode;
     const result = {
       installed: document.documentElement.getAttribute('data-dream-skin') === 'active',
+      imageDecoded: runtime?.imageDecoded === true,
       shellAppearance: document.documentElement.getAttribute('data-dream-shell'),
       documentVisibility: document.visibilityState,
       version: runtime?.version ?? null,
@@ -1480,7 +1283,7 @@ export async function verifySession(session, expectedThemeId = null, expectedRev
     };
     const structurePass = result.scope?.level === 'L0' ||
       (Boolean(result.shell?.visible) && Boolean(result.sidebar?.visible));
-    const basePass = result.installed && result.version === ${JSON.stringify(SKIN_VERSION)} &&
+    const basePass = result.installed && result.imageDecoded === true && result.version === ${JSON.stringify(SKIN_VERSION)} &&
       result.stylePresent && result.businessClassPollution === 0 && structurePass &&
       !result.documentOverflow.x;
     const expectedThemeId = ${JSON.stringify(expectedThemeId)};
@@ -1638,6 +1441,7 @@ function verificationFailureMessage(prefix, verification) {
   const summary = {
     pass: verification.pass,
     installed: verification.installed,
+    imageDecoded: verification.imageDecoded,
     version: verification.version,
     expectedVersion: SKIN_VERSION,
     themeId: verification.themeId,
@@ -1674,7 +1478,7 @@ function verificationFailureMessage(prefix, verification) {
 }
 
 async function runBeginOperation(options) {
-  const connected = await connectCodexTargets(options.port, options.timeoutMs);
+  const connected = await connectCodexTargets(options.browser, options.timeoutMs);
   const operationToken = options.operationToken ?? nextOperationToken();
   let shown = false;
   try {
@@ -1694,7 +1498,7 @@ async function runBeginOperation(options) {
 }
 
 async function runFinishOperation(options) {
-  const connected = await connectCodexTargets(options.port, options.timeoutMs);
+  const connected = await connectCodexTargets(options.browser, options.timeoutMs);
   let shown = false;
   try {
     const results = await Promise.all(connected.map(({ session }) => presentOperationUi(
@@ -1712,7 +1516,7 @@ async function runFinishOperation(options) {
 }
 
 async function runOneShot(options) {
-  const connected = await connectCodexTargets(options.port, options.timeoutMs);
+  const connected = await connectCodexTargets(options.browser, options.timeoutMs);
   const operationToken = options.mode === "once" || options.mode === "remove"
     ? options.operationToken ?? nextOperationToken()
     : null;
@@ -2068,8 +1872,6 @@ async function runWatch(options) {
   let controlOnly = false;
   let mutationEpoch = 0;
   let activeTargetSetups = 0;
-  let browserDiscovery = null;
-  let nextBrowserDiscoveryAttemptAt = 0;
   let discoveryWakePending = false;
   let wakeDiscoveryWait = null;
   const targetSetupWaiters = new Set();
@@ -2098,19 +1900,6 @@ async function runWatch(options) {
       wakeDiscoveryWait = finish;
     });
   };
-  const ensureBrowserDiscovery = async () => {
-    if (browserDiscovery && !browserDiscovery.closed) return;
-    const now = Date.now();
-    if (now < nextBrowserDiscoveryAttemptAt) return;
-    browserDiscovery?.close();
-    browserDiscovery = null;
-    nextBrowserDiscoveryAttemptAt = now + 5000;
-    try {
-      browserDiscovery = await connectBrowserDiscovery(options.port, wakeDiscoveryLoop);
-    } catch (error) {
-      console.error(`[dream-skin] CDP target events unavailable; polling fallback active: ${error.message}`);
-    }
-  };
   let wakeControlWait = null;
   const wakeControlLoop = () => {
     const wake = wakeControlWait;
@@ -2134,6 +1923,8 @@ async function runWatch(options) {
     wakeControlLoop();
     wakeDiscoveryLoop();
   };
+  const browserDiscovery = await openBrowserSession(options, wakeDiscoveryLoop);
+  browserDiscovery.ws.addEventListener("close", stop, { once: true });
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 
@@ -2396,7 +2187,7 @@ async function runWatch(options) {
   });
 
   try {
-    while (!stopping) {
+    while (!stopping && !browserDiscovery.closed) {
       if (activeOperation && !isFreshBusyOperation(activeOperation)) {
         const expiredOperation = activeOperation;
         activeOperation = null;
@@ -2422,7 +2213,7 @@ async function runWatch(options) {
       }
       let targets = [];
       try {
-        targets = await listAppTargets(options.port);
+        targets = await browserDiscovery.listTargets(isExpectedRendererUrl);
         discoveryDelayMs = DISCOVERY_BACKOFF.initialMs;
         discoveryOutageSince = 0;
       } catch (error) {
@@ -2437,7 +2228,6 @@ async function runWatch(options) {
         discoveryDelayMs = nextDiscoveryDelayMs(discoveryDelayMs, outageMs);
         continue;
       }
-      await ensureBrowserDiscovery();
 
       if (controlOnly && !activeOperation) {
         releaseControlSessions();
@@ -2468,7 +2258,7 @@ async function runWatch(options) {
         let recoveryOperation = cycleRecovery;
         beginTargetSetup();
         try {
-          session = await connectTarget(target, options.port);
+          session = await browserDiscovery.attach(target);
           record = {
             session,
             earlyScriptId: null,
@@ -2478,7 +2268,6 @@ async function runWatch(options) {
             operationExternal: false,
           };
           connectionEpoch = mutationEpoch;
-          sessions.set(target.id, record);
           session.on("Page.loadEventFired", () => {
             if (!record.needsLoadFallback) return;
             const fallbackEpoch = mutationEpoch;
@@ -2493,12 +2282,13 @@ async function runWatch(options) {
           const initialOperation = activeOperation;
           recoveryOperation = initialOperation ? null : cycleRecovery;
           const pausing = initialOperation?.status === "pausing";
+          // The page session is attached through the owner-verified browser socket.
+          // Register the marker-guarded bootstrap for navigations before probing the current document.
           if (!controlOnly) {
             try {
               record.earlyScriptId = await registerEarlyForRecord(
                 record, current.payload, current.revision,
               );
-              await session.evaluate(earlyPayloadFor(current.payload, current.revision));
               if (controlOnly || mutationEpoch !== connectionEpoch) await invalidateEarly(record);
             } catch (error) {
               record.needsLoadFallback = true;
@@ -2520,6 +2310,10 @@ async function runWatch(options) {
             if (probe?.excludedPetSurface) rejected.delete(target.id);
             continue;
           }
+          if (record.earlyScriptId && !controlOnly && mutationEpoch === connectionEpoch) {
+            await session.evaluate(earlyPayloadFor(current.payload, current.revision));
+          }
+          sessions.set(target.id, record);
           rejected.delete(target.id);
           if (controlOnly || pausing || mutationEpoch !== connectionEpoch) {
             await invalidateEarly(record);
@@ -2639,14 +2433,8 @@ async function runWatch(options) {
         : Promise.resolve(false)));
     await Promise.all([...sessions.values()].map((record) => removeEarly(record)));
     for (const record of sessions.values()) record.session.close();
-    browserDiscovery?.close();
+    browserDiscovery.close();
   }
-}
-
-async function runOneShotAndExit(options) {
-  await runOneShot(options);
-  await new Promise((resolve) => process.stdout.write("", resolve));
-  process.exit(process.exitCode ?? 0);
 }
 
 if (path.resolve(process.argv[1] || "") === path.resolve(scriptPath)) {
@@ -2671,16 +2459,18 @@ if (path.resolve(process.argv[1] || "") === path.resolve(scriptPath)) {
         artMetadata: loaded.theme.artMetadata ?? null,
         timings: loaded.timings,
       }, null, 2));
-    } else if (options.mode === "begin-operation") {
-      await runBeginOperation(options);
-      await new Promise((resolve) => process.stdout.write("", resolve));
-      process.exit(0);
-    } else if (options.mode === "finish-operation") {
-      await runFinishOperation(options);
-      await new Promise((resolve) => process.stdout.write("", resolve));
-      process.exit(0);
-    } else if (options.mode === "watch") await runWatch(options);
-    else await runOneShotAndExit(options);
+    } else if (options.mode === "watch") {
+      await runWatch(options);
+    } else {
+      options.browser = await openBrowserSession(options);
+      try {
+        if (options.mode === "begin-operation") await runBeginOperation(options);
+        else if (options.mode === "finish-operation") await runFinishOperation(options);
+        else await runOneShot(options);
+      } finally {
+        options.browser.close();
+      }
+    }
   } catch (error) {
     console.error(`[dream-skin] ${error.stack || error.message}`);
     process.exitCode = 1;

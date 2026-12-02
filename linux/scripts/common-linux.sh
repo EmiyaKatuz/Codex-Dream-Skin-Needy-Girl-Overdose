@@ -61,55 +61,64 @@ codex_is_running() {
   pgrep -f "^${CODEX_RUNTIME_EXE//./\\.}( |$)" >/dev/null 2>&1
 }
 
-cdp_ready() {
-  local port="$1"
-  curl --noproxy '*' --silent --fail --max-time 1 "http://127.0.0.1:${port}/json/list" \
-    | "$NODE" -e '
-      let data=""; process.stdin.on("data", c => data += c).on("end", () => {
-        try {
-          const pages = JSON.parse(data);
-          const expected = (value) => {
-            try {
-              const url = new URL(value);
-              return url.protocol === "app:" || (url.protocol === "http:" &&
-                (url.hostname === "localhost" || url.hostname === "127.0.0.1") &&
-                url.port === "5175" && url.pathname === "/" && !url.username && !url.password && !url.hash);
-            } catch { return false; }
-          };
-          process.exit(pages.some((p) => p.type === "page" && expected(p.url)) ? 0 : 1);
-        } catch { process.exit(1); }
-      });'
+port_is_available() {
+  "$NODE" -e '
+    const port = Number(process.argv[1]);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) process.exit(1);
+    const server = require("node:net").createServer();
+    server.once("error", () => process.exit(1));
+    server.listen(port, "127.0.0.1", () => server.close());
+  ' "$1"
 }
 
-wait_for_cdp() {
+capture_browser_id() {
+  local port="$1" browser_id
+  "$NODE" "$SCRIPT_DIR/cdp-owner.mjs" "$port" || return 1
+  browser_id="$("$NODE" "$PROJECT_ROOT/assets/cdp-browser-session.mjs" "$port")" || return 1
+  "$NODE" "$SCRIPT_DIR/cdp-owner.mjs" "$port" || return 1
+  printf '%s\n' "$browser_id"
+}
+
+wait_for_browser_id() {
   local port="$1" deadline=$((SECONDS + 45))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    cdp_ready "$port" && return 0
+    capture_browser_id "$port" 2>/dev/null && return 0
     sleep 0.35
   done
   return 1
+}
+
+session_browser_id() {
+  local port="$1" saved_id live_id
+  saved_id="$(state_field browserId)" || return 1
+  live_id="$(capture_browser_id "$port")" || return 1
+  [ -z "$saved_id" ] || [ "$saved_id" = "$live_id" ] || return 1
+  printf '%s\n' "$live_id"
 }
 
 write_state() {
   local port="$1" pid="$2"
   "$NODE" -e '
     const fs = require("node:fs");
-    const [file, port, pid, root, theme, exe] = process.argv.slice(1);
-    const value = { schemaVersion: 1, platform: process.platform, port: Number(port), injectorPid: Number(pid), projectRoot: root, themeDir: theme, codexExe: exe, updatedAt: new Date().toISOString() };
+    const [file, port, pid, root, theme, exe, browserId] = process.argv.slice(1);
+    const value = { schemaVersion: 1, platform: process.platform, port: Number(port), browserId, injectorPid: Number(pid), projectRoot: root, themeDir: theme, codexExe: exe, updatedAt: new Date().toISOString() };
     const temp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 }); fs.renameSync(temp, file);
-  ' "$STATE_PATH" "$port" "$pid" "$PROJECT_ROOT" "$THEME_DIR" "$CODEX_EXE"
+  ' "$STATE_PATH" "$port" "$pid" "$PROJECT_ROOT" "$THEME_DIR" "$CODEX_EXE" "$3"
+}
+
+state_field() {
+  "$NODE" "$SCRIPT_DIR/read-state-linux.mjs" "$STATE_PATH" "$1"
 }
 
 state_port() {
-  [ -f "$STATE_PATH" ] || return 1
-  "$NODE" -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1])).port || "")); } catch {}' "$STATE_PATH"
+  state_field port
 }
 
 stop_injector() {
-  [ -f "$STATE_PATH" ] || return 0
+  [ -e "$STATE_PATH" ] || [ -L "$STATE_PATH" ] || return 0
   local pid
-  pid="$($NODE -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1])).injectorPid || "")); } catch {}' "$STATE_PATH")"
+  pid="$(state_field injectorPid)" || return 1
   case "$pid" in ''|*[!0-9]*) return 0 ;; esac
   if kill -0 "$pid" 2>/dev/null && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq "$INJECTOR --watch"; then
     kill -TERM "$pid" 2>/dev/null || return 1

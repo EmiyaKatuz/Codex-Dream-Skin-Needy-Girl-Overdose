@@ -4,6 +4,7 @@ import { constants as fsConstants } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyImageDecode } from "../assets/decode-theme-image.mjs";
 import { readImageMetadata } from "./image-metadata.mjs";
 import {
   buildMotionPayload, getMotionSettingsPath, readMotionPreferences,
@@ -797,6 +798,7 @@ export async function loadTheme(themeDir, preferenceOptions = {}) {
   if (!artMetadata) {
     throw new Error("Theme image metadata is invalid or exceeds the 16384px / 50MP safety limit");
   }
+  await verifyImageDecode(imageBytes, artMetadata);
   theme.artMetadata = artMetadata;
   const fingerprint = createHash("sha256")
     .update(themeText, "utf8")
@@ -1563,6 +1565,7 @@ export async function verifySession(
       ?? box(boxableChain[boxableChain.length - 1]);
     const result = {
       installed: document.documentElement.getAttribute('data-dream-skin') === 'active',
+      imageDecoded: runtime?.imageDecoded === true,
       version: runtime?.version ?? null,
       expectedVersion: ${JSON.stringify(SKIN_VERSION)},
       themeId: runtime?.themeId ?? null,
@@ -1652,7 +1655,7 @@ export async function verifySession(
           (internetAngelExpected || result.suggestionLabelColorsMatch)
         ))
       );
-      result.pass = result.installed && result.version === result.expectedVersion &&
+      result.pass = result.installed && result.imageDecoded === true && result.version === result.expectedVersion &&
         result.stylePresent && !result.documentOverflow.x && windowPass &&
         effectiveDocumentPass && viewportPass && structurePass &&
         payloadPass && homePass;

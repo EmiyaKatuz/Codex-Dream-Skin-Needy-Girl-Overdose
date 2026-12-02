@@ -54,11 +54,11 @@ foreach ($invalidUri in @(
 }
 
 $validJson = @'
-{"id":"ver_1234abcd","applyCompatible":true,"themeId":"theme-one","name":"Paper","version":"1.2.3","authorDisplayName":"Author","license":"MIT","packageSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","packageBytes":2048}
+{"id":"ver_1234abcd","approved":true,"applyCompatible":true,"themeId":"theme-one","name":"Paper","version":"1.2.3","authorDisplayName":"Author","license":"MIT","packageSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","packageBytes":2048}
 '@
 $metadata = ConvertFrom-DreamSkinCommunityThemeMetadata -Json $validJson `
   -ExpectedVersionId 'ver_1234abcd'
-if ($metadata.Id -cne 'ver_1234abcd' -or -not $metadata.ApplyCompatible -or
+if ($metadata.Id -cne 'ver_1234abcd' -or -not $metadata.Approved -or -not $metadata.ApplyCompatible -or
   $metadata.ThemeId -cne 'theme-one' -or
   $metadata.Name -cne 'Paper' -or $metadata.Version -cne '1.2.3' -or
   $metadata.AuthorDisplayName -cne 'Author' -or $metadata.License -cne 'MIT' -or
@@ -78,7 +78,20 @@ if ((Get-DreamSkinUnicodeScalarCount -Value $maximumUnicode.Name) -ne 120) {
   throw 'Community display metadata did not count Unicode scalar values consistently.'
 }
 
+$escaped = ConvertFrom-DreamSkinCommunityThemeMetadata -ExpectedVersionId $versionId `
+  -Json $validJson.Replace('Paper', 'Paper: \"a,b\"')
+if ($escaped.Name -cne 'Paper: "a,b"') { throw 'Valid escaped display metadata was rejected.' }
+
 $invalidMetadata = @(
+  @{ Label = 'unapproved'; Json = $validJson.Replace('"approved":true', '"approved":false') },
+  @{ Label = 'missing approval'; Json = $validJson.Replace(',"approved":true', '') },
+  @{ Label = 'string approval'; Json = $validJson.Replace('"approved":true', '"approved":"true"') },
+  @{ Label = 'numeric approval'; Json = $validJson.Replace('"approved":true', '"approved":1') },
+  @{ Label = 'incorrect approval key'; Json = $validJson.Replace('"approved"', '"Approved"') },
+  @{ Label = 'duplicate approval'; Json = $validJson.Replace('"approved":true', '"approved":false,"approved":true') },
+  @{ Label = 'case-ambiguous approval'; Json = $validJson.Replace('"approved":true', '"Approved":false,"approved":true') },
+  @{ Label = 'duplicate escaped key'; Json = $validJson.Replace('"approved":true', '"approv\u0065d":false,"approved":true') },
+  @{ Label = 'extra key'; Json = $validJson.Replace('"approved":true', '"approved":true,"extra":42') },
   @{ Label = 'mismatched id'; Json = $validJson.Replace('ver_1234abcd', 'ver_deadbeef') },
   @{ Label = 'case-ambiguous id key'; Json = $validJson.Replace('"id"', '"ID"') },
   @{ Label = 'not apply-compatible'; Json = $validJson.Replace('"applyCompatible":true', '"applyCompatible":false') },

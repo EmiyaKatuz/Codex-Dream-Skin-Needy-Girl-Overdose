@@ -27,7 +27,7 @@ function element({ visible = true, connected = true, inactive = false, x = 10 } 
     _style: { display: visible ? 'block' : 'none', visibility: 'visible', opacity: '1' },
   };
 }
-function fixture(version, overrides = {}, baseState = 'thread') {
+function fixture(version, overrides = {}, baseState = 'thread', decodeState = { imageDecoded: true }) {
   const nodes = {
     shell: [element()], sidebar: [element()], composer: [element()],
     home: [], icon: [], main: [], input: [], ...overrides,
@@ -45,13 +45,13 @@ function fixture(version, overrides = {}, baseState = 'thread') {
       querySelectorAll: lookup,
       getElementById: () => styleNode,
     },
-    window: { __CODEX_DREAM_SKIN_STATE__: { version, themeId: 'fixture', revision: 'r1',
+    window: { __CODEX_DREAM_SKIN_STATE__: { version, themeId: 'fixture', revision: 'r1', ...decodeState,
       styleMode: 'style', styleNode, scope: { level: 'L1', baseState, missingL1: [] } } },
   };
 }
 for (const [platform, api] of [['macOS', macos], ['Windows', windows]]) {
-  async function verify(overrides, baseState) {
-    const dom = fixture(api.SKIN_VERSION, overrides, baseState);
+  async function verify(overrides, baseState, decodeState) {
+    const dom = fixture(api.SKIN_VERSION, overrides, baseState, decodeState);
     const session = {
       target: { id: 'target' },
       evaluate: async (expression) => vm.runInNewContext(expression, dom),
@@ -66,6 +66,15 @@ for (const [platform, api] of [['macOS', macos], ['Windows', windows]]) {
       ? api.verifySession(session, 'target', 'fixture', 'r1')
       : api.verifySession(session, 'fixture', 'r1');
   }
+  test(`${platform}: visible thread requires a decoded background`, async () => {
+    for (const decodeState of [{}, { imageDecoded: false }]) {
+      const result = await verify({}, 'thread', decodeState);
+      assert.equal(result.shell?.visible, true);
+      assert.equal(result.installed, true);
+      assert.equal(result.imageDecoded, false);
+      assert.equal(result.pass, false);
+    }
+  });
   test(`${platform}: inactive cached Home does not invalidate visible thread`, async () => {
     const home = element({ visible: false, inactive: true });
     home.firstElementChild = element({ visible: false });

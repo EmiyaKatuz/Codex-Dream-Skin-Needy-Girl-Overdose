@@ -149,16 +149,21 @@ fi
 
 if [ "$DEBUG_READY" = "true" ]; then
   if [ -n "$OPERATION_TOKEN" ]; then
-    "$NODE" "$INJECTOR" --remove --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 8000 \
+    "$NODE" "$INJECTOR" --remove --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$(session_browser_id "$PORT")" --timeout-ms 8000 \
       --operation-token "$OPERATION_TOKEN" >/dev/null \
       || fail "Could not remove the live skin from ChatGPT."
   else
-    "$NODE" "$INJECTOR" --remove --port "$PORT" --theme-dir "$THEME_DIR" --timeout-ms 8000 >/dev/null \
+    "$NODE" "$INJECTOR" --remove --port "$PORT" --theme-dir "$THEME_DIR" --browser-id "$(session_browser_id "$PORT")" --timeout-ms 8000 >/dev/null \
       || fail "Could not remove the live skin from ChatGPT."
   fi
   REMOVED="true"
 fi
 
+previous_state='{}'
+if [ -e "$STATE_PATH" ] || [ -L "$STATE_PATH" ]; then
+  previous_state="$(/usr/bin/perl "$SCRIPT_DIR/read-state-macos.pl" "$STATE_PATH" state)" \
+    || fail "Could not read the existing state before pausing."
+fi
 "$NODE" -e '
   const fs = require("node:fs");
   const file = process.argv[1];
@@ -166,8 +171,7 @@ fi
   const themeDir = process.argv[3];
   const root = process.argv[4];
   const keepControlWatcher = process.argv[5] === "true";
-  let prev = {};
-  try { prev = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+  const prev = JSON.parse(fs.readFileSync(0, "utf8"));
   const state = {
     ...prev,
     schemaVersion: 4,
@@ -187,7 +191,7 @@ fi
   const temporary = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(temporary, file);
-  ' "$STATE_PATH" "$PORT" "$THEME_DIR" "$PROJECT_ROOT" "$KEEP_CONTROL_WATCHER"
+  ' "$STATE_PATH" "$PORT" "$THEME_DIR" "$PROJECT_ROOT" "$KEEP_CONTROL_WATCHER" <<< "$previous_state"
 write_operation_state paused "$(dreamskin_text skin_paused)" "$OPERATION_TOKEN" \
   || fail "Could not publish the completed pause state."
 trap - EXIT
