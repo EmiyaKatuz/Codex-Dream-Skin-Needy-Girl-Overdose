@@ -451,6 +451,21 @@ fi
 "$NODE" --test "$ROOT/tests/bundled-presets.test.mjs"
 "$NODE" --test "$ROOT/tests/retired-theme-migration-entry.test.mjs" "$ROOT/tests/runtime-dependency-inventory.test.mjs"
 
+# Locking an existing Darwin file-ID path must work on every macOS runner,
+# including those that do not have the signed Codex application installed.
+(
+  . "$ROOT/scripts/common-macos.sh"
+  . "$ROOT/scripts/theme-switch-lock-macos.sh"
+  STATE_ROOT="$TMP/pinned-state"
+  ensure_state_root
+  pin_existing_theme_state_root
+  [ "$STATE_ROOT" -ef . ]
+  acquire_theme_switch_lock "$(new_operation_token)"
+  [ "$(/bin/cat .theme-switch.lock/owner)" = "$$" ]
+  release_theme_switch_lock
+  [ ! -e .theme-switch.lock ]
+)
+
 run_signed_runtime_switch_test() {
   local switch_home="$TMP/switch-home"
   local switch_state="$switch_home/Library/Application Support/CodexDreamSkinStudio"

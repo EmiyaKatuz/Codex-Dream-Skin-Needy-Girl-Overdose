@@ -40,7 +40,7 @@ DREAM_SKIN_VALIDATED_RUNTIME_NODE=""
 fail() {
   local message="$*"
   if [ -n "${START_ERROR_LOG:-}" ] && [ -n "${STATE_ROOT:-}" ]; then
-    /bin/mkdir -p "$STATE_ROOT" 2>/dev/null || true
+    [ -d "$STATE_ROOT" ] || /bin/mkdir -p "$STATE_ROOT" 2>/dev/null || true
     printf '%s %s\n' "$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$message" >> "$START_ERROR_LOG" 2>/dev/null || true
   fi
   printf 'ChatGPT Dream Skin: %s\n' "$message" >&2
@@ -66,7 +66,9 @@ APPLESCRIPT
 }
 
 ensure_state_root() {
-  /bin/mkdir -p "$STATE_ROOT"
+  # A pinned directory is accessible by its Darwin file ID even though its
+  # synthetic /.vol/<device> parent cannot be created by mkdir -p.
+  [ -d "$STATE_ROOT" ] || /bin/mkdir -p "$STATE_ROOT"
   /bin/chmod 700 "$STATE_ROOT"
 }
 
